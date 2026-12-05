@@ -2,9 +2,10 @@ module code_nco (
     input  logic        clk,
     input  logic        reset,       // phase back to 0
     input  logic [31:0] fword,       // chip rate: fword = f_chip / f_clk × 2^32 (large as it treats a large int like a decimal with many sig fig)
+    input  logic        enable,
+
     output logic        chip_en,     // 1-clock pulse each time a chip boundary is crossed
-    output logic [31:0] phase,       // where we are within the current chip (0 → 2^32)
-    input  logic        enable
+    output logic [31:0] phase        // where we are within the current chip (0 → 2^32)
 );
     // One whole chip = 2^32 units (needs 33 bits to hold).
     localparam logic [32:0] ONE_CHIP = 33'h1_0000_0000;

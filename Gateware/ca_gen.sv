@@ -3,6 +3,7 @@ module ca_gen (
     input  logic       reset,     // load the start state (chip 0)
     input  logic       chip_en,   // 1-clock pulse: move on one chip
     input  logic [5:0] prn,       // 1..32
+    
     output logic       chip,      // current chip (0/1)
     output logic       epoch      // high during chip 0 = start of the 1 ms code
 );

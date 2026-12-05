@@ -18,6 +18,7 @@ const REG_CODE:      u8 = 0x12;   // code fword, then carrier fword
 const REG_SLEW:      u8 = 0x1A;   // u16 LE: delay the code by N samples
 const REG_RESULTS:   u8 = 0x20;   // 6 x int24 LE (ie qe ip qp il ql) + dump count
 const REG_DUMPCNT:   u8 = 0x32;   // 8-bit count of 1 ms dumps
+const REG_MEAS:      u8 = 0x40;   // tick count, then per channel: chip (u16 LE), phase (u16 LE), dumps (u8)
 
 const ID_VALUE:        u8 = 0x5A;
 const STATUS_CAP_BUSY: u8 = 0x02;
@@ -290,6 +291,10 @@ impl Fpga {
     pub async fn read_correlators(&mut self) -> Result<Correlators, spi::Error> {
         let mut s = [0u8; RESULTS_BYTES];
         self.read_correlators_raw(&mut s).await
+    }
+
+    pub async fn read_meas(&mut self, out: &mut [u8]) -> Result<(), spi::Error> {
+        self.read_regs(REG_MEAS, out).await
     }
 }
 

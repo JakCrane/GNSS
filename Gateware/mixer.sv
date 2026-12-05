@@ -3,6 +3,7 @@ module carrier_mixer (
     input  logic               reset,          // carrier phase back to 0
     input  logic signed [2:0]  sample,         // incoming sample: ±1 / ±3
     input  logic        [31:0] carrier_fword,  // IF + Doppler; nominal 32'h4000_0000 = 4.092 MHz
+    
     output logic signed [3:0]  i_mix,          // sample × cos
     output logic signed [3:0]  q_mix           // sample × sin
 );

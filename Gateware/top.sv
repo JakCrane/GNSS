@@ -70,6 +70,18 @@ module top (
     logic [NCH*16-1:0] ch_slew;
     logic [NCH*20-1:0] ie, qe, ip, qp, il, ql;
 
+// ---- measurement tick: every 100 ms, the same clock edge for every channel
+    localparam int MEAS_CLKS = 1_636_800;       // 0.1 s × 16.368 MHz
+    logic [20:0] meas_div  = '0;
+    logic        meas_tick = 1'b0;
+    always_ff @(posedge clk) begin
+        meas_tick <= (meas_div == 21'(MEAS_CLKS - 1));
+        meas_div  <= (meas_div == 21'(MEAS_CLKS - 1)) ? '0 : meas_div + 1'b1;
+    end
+
+    logic [NCH*10-1:0] chip_idx;
+    logic [NCH*16-1:0] code_phase;
+
     for (genvar i = 0; i < NCH; i++) begin : g_ch
         channel ch (
             .clk           (clk),
@@ -78,13 +90,17 @@ module top (
             .code_fword    (ch_code_fword[i*32 +: 32]),
             .carrier_fword (ch_carr_fword[i*32 +: 32]),
             .sample        (sample),
+            .slew          (ch_slew[i*16 +: 16]),
+            .slew_load     (ch_slew_load[i]),
+
             .ie (ie[i*20 +: 20]), .qe (qe[i*20 +: 20]),
             .ip (ip[i*20 +: 20]), .qp (qp[i*20 +: 20]),
             .il (il[i*20 +: 20]), .ql (ql[i*20 +: 20]),
+            .early(), .prompt(), .late(), 
             .dump          (dump[i]),
-            .early(), .prompt(), .late(), .epoch(),
-            .slew          (ch_slew[i*16 +: 16]),
-            .slew_load     (ch_slew_load[i])
+            .epoch(),
+            .chip_idx(chip_idx[i*10 +: 10]),
+            .code_phase(code_phase[i*16 +: 16])
         );
     end
 
@@ -95,22 +111,29 @@ module top (
         .rx_byte        (rx_byte),
         .rx_valid       (rx_valid),
         .rx_first       (rx_first),
-        .tx_byte        (tx_byte),
         .ld             (ld_sync),
         .cap_busy       (busy),
         .tx_taken       (tx_taken),
         .cap_rdata      (rdata),
+        .active         (spi_active),
+        .dump           (dump),
+        .ie(ie), .qe(qe), .ip(ip), .qp(qp), .il(il), .ql(ql),
+        .meas_tick      (meas_tick),
+        .chip_idx       (chip_idx),
+        .code_phase     (code_phase),
+
+        .tx_byte        (tx_byte),
+        
+        // Things MCU control through regs
         .cap_start      (cap_start),
         .cap_next       (cap_next),
-        .active         (spi_active),
+        
         .ch_reset       (ch_reset),
         .ch_prn         (ch_prn),
         .ch_code_fword  (ch_code_fword),
         .ch_carr_fword  (ch_carr_fword),
         .ch_slew        (ch_slew),
-        .ch_slew_load   (ch_slew_load),
-        .dump           (dump),
-        .ie(ie), .qe(qe), .ip(ip), .qp(qp), .il(il), .ql(ql)
+        .ch_slew_load   (ch_slew_load)
     );
 
     capture cap (

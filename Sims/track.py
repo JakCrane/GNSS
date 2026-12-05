@@ -15,6 +15,8 @@ can be post-processed later:
                                the 8-bit dump counter). Read with load_prompts().
         prompts_pll_ch<n>.bin  same, for the part of the run with the carrier loop on
         timing.txt             the board's "loop:" timing reports
+        meas.csv               the FPGA measurement latch (10 Hz): code position of every
+                               tracked channel on one clock edge -> pseudoranges (position.py)
 
 After acquisition it fills channels 0..N-1 in turn: for each, it points the
 channel at the next-strongest acquired PRN ("ch"), runs the board's
@@ -237,6 +239,14 @@ class Logger:
                            "dll_disc", "code_corr_chips_s",          # blank when not tracking
                            "mode", "carrier_doppler_hz", "pll_lock"])  # last two: PLL on
         self.timing_f = open(os.path.join(run_dir, "timing.txt"), "w")
+        # FPGA measurement latch ("meas:" lines, 10 Hz). Per tracked channel: the latched
+        # chip / phase / dump count, plus how many 1 ms records of that channel's current
+        # mode had arrived when the line did - that places the tick on the 1 ms timeline
+        # (the 8-bit dump count alone repeats every 256 ms). Used by position.py.
+        self.meas_f = open(os.path.join(run_dir, "meas.csv"), "w", newline="")
+        self.meas = csv.writer(self.meas_f)
+        self.meas.writerow(["t_s", "unix_time", "tick", "ch", "prn", "chip", "phase",
+                            "dumps", "mode", "records_so_far"])
         self.last_print = 0.0
 
     def set_channel(self, ch: int, prn: int, doppler: float):
@@ -278,6 +288,25 @@ class Logger:
                 self.chan[ch]["mode"] = "pll" if m.group(2) == "dll+pll" else "dll"
             print(line)
             return line
+        if line.startswith("meas:"):
+            # "meas: <tick> <chip> <phase> <dumps> ..." one triple per channel
+            f = line.split()[1:]
+            try:
+                tick, vals = int(f[0]), [int(v) for v in f[1:]]
+            except (ValueError, IndexError):
+                return line
+            now = time.time()
+            for ch in range(len(vals) // 3):
+                c = self.chan.get(ch)
+                if c is None or c["mode"] not in ("dll", "pll"):
+                    continue                   # not tracking: the latched values mean nothing
+                chip, phase, dumps = vals[3 * ch: 3 * ch + 3]
+                seg = self.segs.get((ch, c["mode"]))
+                recs = seg.stats.records if seg else 0
+                self.meas.writerow([f"{now - self.t0:.3f}", f"{now:.3f}", tick, ch, c["prn"],
+                                    chip, phase, dumps, c["mode"], recs])
+            self.meas_f.flush()
+            return line
         if line.startswith("loop:"):
             self.timing_f.write(f"{time.time() - self.t0:8.1f}  {line}\n")
             self.timing_f.flush()
@@ -305,6 +334,7 @@ class Logger:
     def close(self):
         self.csv_f.close()
         self.timing_f.close()
+        self.meas_f.close()
         print()
         for (ch, mode), seg in sorted(self.segs.items()):
             seg.close()

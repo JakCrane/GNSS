@@ -10,7 +10,7 @@ mod usb;
 use embassy_executor::Spawner;
 use embassy_stm32::Config;
 use core::fmt::Write as _;
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
 use embassy_futures::select::{select, Either};
 use commands::{Cmd, CMDS};
@@ -74,6 +74,8 @@ async fn main(spawner: Spawner) {
     let mut chans: [Chan; NCH] = core::array::from_fn(|_| Chan::new());
     let mut csign: f64 = 1.0;
     let mut tm = Timing::default();                                     // loop timing report
+    let mut next_meas = Instant::now();          // when to next poll the measurement latch
+    let mut last_tick: Option<u8> = None;        // tick count of the last snapshot sent
 
     loop {
         // holds the main loop up until the terminal opens the port
@@ -212,7 +214,14 @@ async fn main(spawner: Spawner) {
                             tm = Timing { passes: tm.passes, ..Timing::default() };
                         }
                     }
-
+                    if tracking && Instant::now() >= next_meas {
+                        next_meas = Instant::now() + Duration::from_millis(50);
+                        let mut m = [0u8; MEAS_BYTES];
+                        if fpga.read_meas(&mut m).await.is_ok() && last_tick != Some(m[0]) {
+                            last_tick = Some(m[0]);
+                            send_meas_line(&m);
+                        }
+                    }
                     // Let the USB tasks run every pass, even when the next dump is already waiting.
                     embassy_futures::yield_now().await;
                 }
@@ -222,6 +231,7 @@ async fn main(spawner: Spawner) {
 }
 
 const NCH: usize = 4;      // must match the bitstream ("nch:" on connect)
+const MEAS_BYTES: usize = 1 + 5 * NCH;   // must match regs.sv
 
 /// Worst-case times (us) since the last report.
 #[derive(Default)]
@@ -307,6 +317,22 @@ fn send_status_line(ch: u8, c: &fpga::Correlators, trk: Option<&fpga::Tracker>) 
         if t.carrier_loop {
             let _ = write!(l, " f={:+.2} lock={:+.2}", t.doppler, t.lock);
         }
+    }
+    let _ = l.push_str("\r\n");
+    usb::send(&l);
+}
+
+/// "meas: <tick> <chip> <phase> <dumps> ..." one triple per channel, in channel order.
+/// chip = 0..1022 (early replica), phase = fraction of that chip × 65536,
+/// dumps = the channel's dump count at the tick.
+fn send_meas_line(m: &[u8; MEAS_BYTES]) {
+    let mut l: String<160> = String::new();
+    let _ = write!(l, "meas: {}", m[0]);
+    for ch in 0..NCH {
+        let b = &m[1 + 5 * ch..6 + 5 * ch];
+        let chip  = u16::from_le_bytes([b[0], b[1]]);
+        let phase = u16::from_le_bytes([b[2], b[3]]);
+        let _ = write!(l, " {} {} {}", chip, phase, b[4]);
     }
     let _ = l.push_str("\r\n");
     usb::send(&l);

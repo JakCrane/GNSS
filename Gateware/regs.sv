@@ -2,48 +2,52 @@ module regs #(
     parameter int NCH = 4                       // tracking channels (1..8)
 ) (
     input  logic       clk,
-    // from mcu_spi
     input  logic [7:0] rx_byte,
     input  logic       rx_valid,
     input  logic       rx_first,
-    output logic [7:0] tx_byte,
-    // things to report
     input  logic       ld,
     input  logic       cap_busy,
-
     input  logic       tx_taken,
     input  logic [7:0] cap_rdata,
+    input  logic       active,                  // from mcu_spi: CS low
+    input  logic [NCH-1:0]    dump,
+    input  logic [NCH*20-1:0] ie, qe, ip, qp, il, ql,
+    input  logic              meas_tick,
+    input  logic [NCH*10-1:0] chip_idx,
+    input  logic [NCH*16-1:0] code_phase,
+    
+    output logic [7:0] tx_byte,
     output logic       cap_start,
     output logic       cap_next,
-
-    input  logic       active,                  // from mcu_spi: CS low
-
-    // per-channel signals, channel i in bits [i*W +: W]
     output logic [NCH-1:0]    ch_reset,
     output logic [NCH*6-1:0]  ch_prn,
     output logic [NCH*32-1:0] ch_code_fword,
     output logic [NCH*32-1:0] ch_carr_fword,
     output logic [NCH*16-1:0] ch_slew,
-    output logic [NCH-1:0]    ch_slew_load,
-    input  logic [NCH-1:0]    dump,
-    input  logic [NCH*20-1:0] ie, qe, ip, qp, il, ql
+    output logic [NCH-1:0]    ch_slew_load
 );
-
+    // random info, id health check ect
     localparam logic [6:0] A_ID        = 7'h00;
     localparam logic [6:0] A_STATUS    = 7'h01;
     localparam logic [6:0] A_CTRL      = 7'h02;   // write bit 0 = 1 → start capture
     localparam logic [6:0] A_CAPDATA   = 7'h03;   // each read = next captured byte
     localparam logic [6:0] A_DUMPFLAGS = 7'h04;   // bit i = channel i dumped since last read; reading clears
     localparam logic [6:0] A_NCH       = 7'h05;   // number of channels in this build
+    
     localparam logic [6:0] A_CH_SEL    = 7'h0F;   // which channel 0x10..0x32 refer to
+    // DLL fix
     localparam logic [6:0] A_CH_CTRL   = 7'h10;   // bit 0 = hold channel in reset
     localparam logic [6:0] A_CH_PRN    = 7'h11;
     localparam logic [6:0] A_CODE      = 7'h12;   // 4 bytes LE: 0x12..0x15
     localparam logic [6:0] A_CARR      = 7'h16;   // 4 bytes LE: 0x16..0x19
     localparam logic [6:0] A_SLEW      = 7'h1A;   // 2 bytes LE: 0x1A..0x1B, high byte arms it
+
     localparam logic [6:0] A_RESULTS   = 7'h20;   // 6 x int24 LE + dump count: 0x20..0x32
     localparam logic [6:0] A_DUMPCNT   = 7'h32;
 
+    localparam logic [6:0] A_MEAS      = 7'h40;   // tick, then 5 bytes per channel
+    localparam int         MEAS_BYTES = 1 + 5 * NCH;
+    localparam logic [6:0] A_MEAS_END = A_MEAS + 7'(MEAS_BYTES - 1);
     // ---------------------------------------------------------------- SPI framing
     logic [6:0] addr = '0;
     wire        hdr_write = rx_byte[7];
@@ -175,10 +179,15 @@ module regs #(
     wire [151:0] results = rx_first ? results_live : snap;
     wire [4:0]   res_idx = rd_addr - A_RESULTS;
 
+    wire [MEAS_BYTES*8-1:0] meas_rd  = rx_first ? meas : meas_snap;
+    wire [6:0]              meas_idx = rd_addr - A_MEAS;
+    
     // ---------------------------------------------------------------- read mux
     always_comb begin
         if (rd_addr >= A_RESULTS && rd_addr <= A_DUMPCNT) begin
             tx_byte = results[res_idx*8 +: 8];               // byte number res_idx
+        end else if (rd_addr >= A_MEAS && rd_addr <= A_MEAS_END) begin
+            tx_byte = meas_rd[meas_idx*8 +: 8];
         end else begin
             case (rd_addr)
                 A_ID:        tx_byte = 8'h5A;
@@ -194,5 +203,36 @@ module regs #(
 
     assign cap_start = wr && (addr == A_CTRL) && rx_byte[0];
     assign cap_next  = tx_taken && loaded_capdata;
+
+    // ---------------------------------------------------------------- measurement latch
+    // On meas_tick, every channel's code position is copied on the same clock edge.
+    // Byte k of the block is meas[k*8 +: 8]; multi-byte values little-endian.
+    //   0         tick count
+    //   1+5i, 2+5i  chip index (10 bits)
+    //   3+5i, 4+5i  code NCO phase (top 16 bits)
+    //   5+5i        dump count at the tick
+    logic [7:0]              tick_cnt = '0;
+    logic [MEAS_BYTES*8-1:0] meas     = '0;
+
+    always_ff @(posedge clk) begin
+        if (meas_tick) begin
+            tick_cnt   <= tick_cnt + 1'b1;
+            meas[7:0]  <= tick_cnt + 1'b1;
+            for (int i = 0; i < NCH; i++) begin
+                meas[(1 + 5*i)*8 +: 16] <= {6'b0, chip_idx[i*10 +: 10]};
+                meas[(3 + 5*i)*8 +: 16] <= code_phase[i*16 +: 16];
+                // + dump[i]: if this channel dumps on the same clock, chip_idx is already 0
+                // but dump_cnt only goes up next clock, so add it here to keep them consistent
+                meas[(5 + 5*i)*8 +: 8]  <= dump_cnt[i*8 +: 8] + 8'(dump[i]);
+            end
+        end
+    end
+
+    // freeze it when a frame starts, like the results, so a tick mid-read can't tear it
+    logic [MEAS_BYTES*8-1:0] meas_snap = '0;
+    always_ff @(posedge clk)
+        if (rx_first) meas_snap <= meas;
+
+
 
 endmodule

@@ -5,14 +5,17 @@ module channel (
     input  logic [31:0]         code_fword,
     input  logic [31:0]         carrier_fword,
     input  logic signed [2:0]   sample,    
+    input  logic [15:0]         slew,
+    input  logic                slew_load,
+
     output logic signed [19:0]  ie, ip, il, qe, qp, ql,   
-    output logic                dump, 
     output logic                early,
     output logic                prompt, // now (as in not late not early)
     output logic                late,
+    output logic                dump, 
     output logic                epoch,
-    input  logic [15:0]         slew,
-    input  logic                slew_load
+    output logic [9:0]          chip_idx,
+    output logic [15:0]         code_phase
 );
 
     logic [15:0] slew_left = '0;
@@ -30,13 +33,15 @@ module channel (
     logic [31:0] phase;
 
     logic [15:0] chip_array = '0;
+
     code_nco nco (
         .clk     (clk),
         .reset   (reset),
         .fword   (code_fword),
+        .enable  (slew_left == 0),
+
         .chip_en (chip_en),
-        .phase   (phase),
-        .enable  (slew_left == 0)
+        .phase   (phase)
     );
 
     ca_gen ca (
@@ -44,9 +49,20 @@ module channel (
         .reset (reset),
         .chip_en (chip_en),
         .prn (prn),
+
         .chip (chip),
         .epoch (epoch)
     );
+
+    // which chip of the 1023 the code generator is on: moves with ca_gen on every
+    // chip_en and resets with it, so chip_cnt == 0 exactly when epoch is high
+    logic [9:0] chip_cnt = '0;
+    always_ff @(posedge clk)
+        if (reset)        chip_cnt <= '0;
+        else if (chip_en) chip_cnt <= (chip_cnt == 10'd1022) ? '0 : chip_cnt + 1'b1;
+
+    assign chip_idx   = chip_cnt;
+    assign code_phase = phase[31:16];
 
     always_ff @(posedge clk) begin
         chip_array <= {chip_array[14:0], chip};
@@ -70,6 +86,7 @@ module channel (
         .reset(reset), 
         .sample(sample),
         .carrier_fword(carrier_fword), 
+        
         .i_mix(i_mix), 
         .q_mix(q_mix)
     );
