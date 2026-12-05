@@ -1,0 +1,22 @@
+======== RUN 1: /home/jack/Documents/GNSS/Sims/runs/20261205_230747
+ch PRN search |   DLL: |P| start->end held | PLL locked   f start->end (Hz) | data gaps (dll/pll)
+ 0   1   32.5 |       735 ->     786   NO |         0%    +259.4->   -84.3 | 756/300000 / 0/179990
+ 1  32   42.3 |      4798 ->    5362  yes |       100%    -771.8->  -880.7 | 504/300000 / 0/179990
+ 2   2   47.3 |      5502 ->    4698  yes |       100%    -982.6-> -1043.5 | 253/299990 / 0/179980
+ 3   8   34.2 |      5799 ->    1999   NO |        41%   -3818.1-> -4147.5 | 0/299990 / 3/179980
+
+ch0  PLL: locked (cos2phi > 0.6) 0% of the time after the FLL stage; loop frequency +37.51 -> +349.09 Hz (200 ms averages)
+ch0  frames: 0 subframes passed parity
+ch1  PLL: locked (cos2phi > 0.6) 100% of the time after the FLL stage; loop frequency +21.59 -> +172.51 Hz (200 ms averages)
+ch1  C/N0 estimate while locked: 43.8 dB-Hz
+ch1  frames: 49 subframes passed parity
+ch2  PLL: locked (cos2phi > 0.6) 100% of the time after the FLL stage; loop frequency +13.97 -> +82.78 Hz (200 ms averages)
+ch2  C/N0 estimate while locked: 44.5 dB-Hz
+ch2  frames: 49 subframes passed parity
+ch3  PLL: locked (cos2phi > 0.6) 99% of the time after the FLL stage; loop frequency +21.73 -> +75.48 Hz (200 ms averages)
+ch3  C/N0 estimate while locked: 41.6 dB-Hz
+ch3  frames: 0 subframes passed parity
+ch1  subframe IDs [3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1]  <-- 1,2,3 in a row: ephemeris available
+ch1  GPS time of last subframe: Sat 23:13:36
+ch2  subframe IDs [3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1]  <-- 1,2,3 in a row: ephemeris available
+ch2  GPS time of last subframe: Sat 23:13:36
