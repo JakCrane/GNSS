@@ -13,6 +13,8 @@ can be post-processed later:
         prompts_ch<n>.bin      every 1 ms dump of channel n while only the DLL runs:
                                19-byte records (6 x int24 LE: ie qe ip qp il ql, then
                                the 8-bit dump counter). Read with load_prompts().
+                               The 8-channel firmware streams only ip, qp and the dump
+                               count ("P" lines); ie qe il ql are then stored as 0.
         prompts_pll_ch<n>.bin  same, for the part of the run with the carrier loop on
         timing.txt             the board's "loop:" timing reports
         meas.csv               the FPGA measurement latch (10 Hz): code position of every
@@ -41,8 +43,10 @@ Usage:
     --flip-csign  flip the carrier loop's sign first (if the FLL ran away last time)
 
 Default (field run): python3 track.py
-    = capture, acquire, up to 4 satellites searched + tracked, 5 min DLL-only
-      recording, then live DLL+PLL on all of them until Ctrl-C.
+    = capture, acquire, up to one satellite per board channel (8) searched +
+      tracked, 5 min DLL-only recording, then live DLL+PLL on all of them until Ctrl-C.
+    Each code search takes ~6 s and the channels already tracking coast meanwhile,
+    so filling 8 channels takes ~50 s.
     If the PLL runs away:  python3 track.py --dll-secs 10 --flip-csign
 """
 import argparse
@@ -70,8 +74,45 @@ STATUS_RE = re.compile(
     r"^c(\d)\s+E\s*(-?\d+),\s*(-?\d+)\s+P\s*(-?\d+),\s*(-?\d+)\s+L\s*(-?\d+),\s*(-?\d+)\s+d=(\d+)"
     r"(?:\s+dll=([-+]?[\d.]+)\s+corr=([-+]?[\d.]+))?"
     r"(?:\s+f=([-+]?[\d.]+)\s+lock=([-+]?[\d.]+))?")
-STREAM_RE = re.compile(r"^S(\d) ([0-9a-f]+)$")
+STREAM_RE = re.compile(r"^([SP])(\d) ([0-9a-f]+)$")   # S: 19-byte records (old), P: 7-byte prompt only
 TRK_RE = re.compile(r"^trk: n=(\d) on \((dll(?:\+pll)?)\)")
+
+
+# ---------------------------------------------------------------- serial lines
+class FastLines:
+    """Line reader for the board's port. pyserial's readline() reads one byte per system
+    call, which can't keep up with 8 channels of 1 ms stream (~300 kB/s of hex); this reads
+    whatever has arrived in one go and splits it into lines. Same readline()/write()/
+    reset_input_buffer() calls as the serial.Serial it wraps."""
+
+    def __init__(self, ser: serial.Serial):
+        self.ser = ser
+        self.buf = bytearray()
+
+    def write(self, data: bytes):
+        return self.ser.write(data)
+
+    def reset_input_buffer(self):
+        self.ser.reset_input_buffer()
+        self.buf.clear()
+
+    def readline(self) -> bytes:
+        """Next line including its newline; on timeout, whatever partial line there is."""
+        deadline = time.time() + (self.ser.timeout or 0)
+        while True:
+            i = self.buf.find(b"\n")
+            if i >= 0:
+                line = bytes(self.buf[:i + 1])
+                del self.buf[:i + 1]
+                return line
+            n = self.ser.in_waiting
+            chunk = self.ser.read(n if n else 1)       # idle: wait up to the timeout for 1 byte
+            if chunk:
+                self.buf += chunk
+            elif time.time() >= deadline:
+                line = bytes(self.buf)
+                self.buf.clear()
+                return line
 
 
 # ---------------------------------------------------------------- capture
@@ -146,6 +187,7 @@ def acquire_all(path: str, report_path: str):
 
 # ---------------------------------------------------------------- 1 ms stream
 RECORD_BYTES = 19        # same layout as registers 0x20..0x32: 6 x int24 LE + dump count
+COMPACT_BYTES = 7        # "P" stream lines: ip, qp (int24 LE) + dump count
 
 
 class StreamStats:
@@ -201,12 +243,19 @@ class Segment:
         self.f = None                      # opened on first data, so unused modes leave no file
         self.stats = StreamStats()
 
-    def add_hex(self, hexpart: str):
+    def add_hex(self, hexpart: str, compact: bool = False):
         try:
             raw = bytes.fromhex(hexpart)
         except ValueError:
             self.stats.bad_lines += 1
             return
+        if compact:
+            # "P" lines: 7-byte records (ip, qp, dumps) -> the usual 19-byte layout, E/L = 0
+            if len(raw) % COMPACT_BYTES:
+                self.stats.bad_lines += 1
+                return
+            raw = b"".join(bytes(6) + raw[k:k + 6] + bytes(6) + raw[k + 6:k + 7]
+                           for k in range(0, len(raw), COMPACT_BYTES))
         if len(raw) % RECORD_BYTES:
             self.stats.bad_lines += 1      # truncated line: drop it, the gap shows up
             return
@@ -262,10 +311,10 @@ class Logger:
     def handle(self, line: str) -> str:
         m = STREAM_RE.match(line)
         if m:
-            ch = int(m.group(1))
+            ch = int(m.group(2))
             mode = self.chan.get(ch, {}).get("mode", "open")
             if mode in ("dll", "pll"):
-                self._seg(ch, mode).add_hex(m.group(2))
+                self._seg(ch, mode).add_hex(m.group(3), compact=(m.group(1) == "P"))
             return line
         m = STATUS_RE.match(line)
         if m:
@@ -313,7 +362,7 @@ class Logger:
         return line
 
     def print_row(self):
-        """One line per second: every tracked channel's E/P/L and loop state."""
+        """Once a second: every tracked channel's E/P/L and loop state, 4 per line."""
         now = time.time()
         if now - self.last_print < 1.0:
             return
@@ -328,8 +377,9 @@ class Logger:
             if c["mode"] == "pll":
                 s += f" f{fhz:>8} lock{lock:>6}"
             parts.append(s)
-        if parts:
-            print(f"{now - self.t0:6.0f}s  " + "  |  ".join(parts))
+        for k in range(0, len(parts), 4):
+            head = f"{now - self.t0:6.0f}s  " if k == 0 else " " * 9
+            print(head + "  |  ".join(parts[k:k + 4]))
 
     def close(self):
         self.csv_f.close()
@@ -420,10 +470,13 @@ def main() -> None:
     os.makedirs(run_dir, exist_ok=True)
     cap_path = os.path.join(run_dir, "capture.bin")
 
-    with serial.Serial(args.port, timeout=1) as s:
-        s.dtr = True
+    with serial.Serial(args.port, timeout=1) as ser:
+        ser.dtr = True
+        s = FastLines(ser)
         board_nch = read_nch(s)
-        nch = args.nch or board_nch or 4
+        nch = args.nch or board_nch or 4                    # 4: firmware too old to say
+        if board_nch and nch > board_nch:
+            sys.exit(f"--nch {nch} but the board only has {board_nch} channels")
         print(f"board reports nch: {board_nch or '?'}; using {nch} channel(s)")
 
         data = capture(s)

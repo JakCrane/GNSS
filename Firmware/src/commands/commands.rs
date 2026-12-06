@@ -66,7 +66,7 @@ async fn handle(line: &str) {
             }
         }
         Some("csign") => CMDS.send(Cmd::FlipCarrierSign).await,
-        // spi <MHz>: change the FPGA SPI clock (2, 4 or 8)
+        // spi <MHz>: change the FPGA SPI clock (1, 2 or 4; the FPGA can't follow faster)
         Some("spi") => {
             if let Some(mhz) = words.next().and_then(|s| s.parse::<u32>().ok()) {
                 CMDS.send(Cmd::SpiSpeed { mhz }).await;

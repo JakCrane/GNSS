@@ -15,8 +15,9 @@ module regs #(
     input  logic              meas_tick,
     input  logic [NCH*10-1:0] chip_idx,
     input  logic [NCH*16-1:0] code_phase,
-    
+
     output logic [7:0] tx_byte,
+    output logic       irq,                     // high while any channel has an unread dump
     output logic       cap_start,
     output logic       cap_next,
     output logic [NCH-1:0]    ch_reset,
@@ -33,7 +34,10 @@ module regs #(
     localparam logic [6:0] A_CAPDATA   = 7'h03;   // each read = next captured byte
     localparam logic [6:0] A_DUMPFLAGS = 7'h04;   // bit i = channel i dumped since last read; reading clears
     localparam logic [6:0] A_NCH       = 7'h05;   // number of channels in this build
-    
+    localparam logic [6:0] A_ALLRES    = 7'h06;   // read:  every channel's 19 result bytes, ch0 first (streaming)
+                                                  //        reading it also clears the dump flags, like 0x04
+    localparam logic [6:0] A_NCO_ALL   = 7'h07;   // write: [mask] then 8 bytes per channel: code[4], carr[4] (streaming)
+
     localparam logic [6:0] A_CH_SEL    = 7'h0F;   // which channel 0x10..0x32 refer to
     // DLL fix
     localparam logic [6:0] A_CH_CTRL   = 7'h10;   // bit 0 = hold channel in reset
@@ -48,14 +52,20 @@ module regs #(
     localparam logic [6:0] A_MEAS      = 7'h40;   // tick, then 5 bytes per channel
     localparam int         MEAS_BYTES = 1 + 5 * NCH;
     localparam logic [6:0] A_MEAS_END = A_MEAS + 7'(MEAS_BYTES - 1);
+
+    localparam int         RES_BYTES = 19;
+    localparam int         ALL_BYTES = RES_BYTES * NCH;
+
     // ---------------------------------------------------------------- SPI framing
     logic [6:0] addr = '0;
     wire        hdr_write = rx_byte[7];
     wire  [6:0] hdr_addr  = rx_byte[6:0];
     logic       is_write  = 1'b0;            // remembered from the header
 
-    wire [6:0] next_addr = (addr == A_CAPDATA) ? addr : addr + 1'b1;
-    wire [6:0] rd_addr   = rx_first ? hdr_addr : next_addr;
+    // streaming addresses stay put: every byte of the frame goes to / comes from the same port
+    wire       stream_addr = (addr == A_CAPDATA) || (addr == A_ALLRES) || (addr == A_NCO_ALL);
+    wire [6:0] next_addr   = stream_addr ? addr : addr + 1'b1;
+    wire [6:0] rd_addr     = rx_first ? hdr_addr : next_addr;
 
     wire wr = rx_valid && !rx_first && is_write;
 
@@ -81,6 +91,28 @@ module regs #(
     // starting at 0x0F selects and configures in one go: [sel, ctrl, prn, code, carr, slew].
     logic [2:0] sel = '0;
     wire        sel_ok = (32'(sel) < NCH);
+
+    // ---------------------------------------------------------------- burst NCO write
+    // A_NCO_ALL write frame: byte 0 = mask (bit i: update channel i), then 8 bytes for each
+    // channel 0..NCH-1 in turn (code fword LE, carrier fword LE). Bytes for channels not in
+    // the mask are ignored. Like the per-channel path, the words land in the shadows and go
+    // live at frame end, so every channel changes on the same clock.
+    logic [6:0] nco_ptr  = '0;                    // byte number within the frame (0 = mask)
+    logic [7:0] nco_mask = '0;
+    wire  [5:0] nco_k    = 6'(nco_ptr - 7'd1);    // data byte number after the mask
+    wire  [2:0] nco_ch   = nco_k[5:3];
+    wire  [2:0] nco_b    = nco_k[2:0];            // 0..3 code, 4..7 carrier
+    wire        nco_wr   = wr && (addr == A_NCO_ALL) && (nco_ptr != 0) && (nco_ptr <= 7'(8 * NCH))
+                           && (32'(nco_ch) < NCH) && nco_mask[nco_ch];
+
+    always_ff @(posedge clk) begin
+        if (rx_first) begin
+            nco_ptr <= '0;
+        end else if (wr && addr == A_NCO_ALL) begin
+            if (nco_ptr == 0) nco_mask <= rx_byte;
+            if (nco_ptr != '1) nco_ptr <= nco_ptr + 1'b1;   // stop at the end, don't wrap
+        end
+    end
 
     // ---------------------------------------------------------------- per-channel shadows
     // Written byte by byte during a frame; copied to the live registers at frame end so a
@@ -111,6 +143,11 @@ module regs #(
                     default: ;
                 endcase
             end
+        end
+        // burst path (A_NCO_ALL): same shadows, channel from the byte position
+        if (nco_wr) begin
+            if (!nco_b[2]) sh_code[nco_ch*32 + nco_b[1:0]*8 +: 8] <= rx_byte;
+            else           sh_carr[nco_ch*32 + nco_b[1:0]*8 +: 8] <= rx_byte;
         end
     end
 
@@ -154,12 +191,15 @@ module regs #(
         always_ff @(posedge clk) if (dump[i]) dump_cnt[i*8 +: 8] <= dump_cnt[i*8 +: 8] + 1'b1;
     end
 
-    // Sticky "new dump" flags, one per channel. Reading A_DUMPFLAGS returns them and
-    // clears exactly what was returned; a dump on the same clock is kept for next time.
+    // Sticky "new dump" flags, one per channel. Reading A_DUMPFLAGS (or starting a burst read
+    // of A_ALLRES) clears them; a dump on that same clock is kept for next time - its new
+    // results weren't in the snapshot either, so the next read picks it up.
     logic [NCH-1:0] dump_flags = '0;
-    wire flags_read = rx_first && !hdr_write && (hdr_addr == A_DUMPFLAGS);
+    wire flags_read = rx_first && !hdr_write && (hdr_addr == A_DUMPFLAGS || hdr_addr == A_ALLRES);
     always_ff @(posedge clk)
         dump_flags <= (flags_read ? '0 : dump_flags) | dump;
+
+    assign irq = |dump_flags;
 
     // ---------------------------------------------------------------- results (selected channel)
     // the selected channel's correlators, sign-extended 20 -> 24 bits
@@ -177,32 +217,32 @@ module regs #(
         if (rx_first) snap <= results_live;       // freeze everything when a frame starts
 
     wire [151:0] results = rx_first ? results_live : snap;
-    wire [4:0]   res_idx = rd_addr - A_RESULTS;
+    wire [4:0]   res_idx = 5'(rd_addr - A_RESULTS);
 
-    wire [MEAS_BYTES*8-1:0] meas_rd  = rx_first ? meas : meas_snap;
-    wire [6:0]              meas_idx = rd_addr - A_MEAS;
-    
-    // ---------------------------------------------------------------- read mux
-    always_comb begin
-        if (rd_addr >= A_RESULTS && rd_addr <= A_DUMPCNT) begin
-            tx_byte = results[res_idx*8 +: 8];               // byte number res_idx
-        end else if (rd_addr >= A_MEAS && rd_addr <= A_MEAS_END) begin
-            tx_byte = meas_rd[meas_idx*8 +: 8];
-        end else begin
-            case (rd_addr)
-                A_ID:        tx_byte = 8'h5A;
-                A_STATUS:    tx_byte = {6'b0, cap_busy, ld};
-                A_CAPDATA:   tx_byte = cap_rdata;
-                A_DUMPFLAGS: tx_byte = 8'(dump_flags);
-                A_NCH:       tx_byte = 8'(NCH);
-                A_CH_SEL:    tx_byte = {5'b0, sel};
-                default:     tx_byte = 8'h00;
-            endcase
-        end
-    end
+    // ---------------------------------------------------------------- results (all channels)
+    // Same byte layout as 0x20..0x32, channel after channel, read through the A_ALLRES port.
+    logic [ALL_BYTES*8-1:0] all_live;
+    always_comb
+        for (int i = 0; i < NCH; i++)
+            all_live[i*RES_BYTES*8 +: RES_BYTES*8] = {dump_cnt[i*8 +: 8],
+                {{4{ql[i*20+19]}}, ql[i*20 +: 20]}, {{4{il[i*20+19]}}, il[i*20 +: 20]},
+                {{4{qp[i*20+19]}}, qp[i*20 +: 20]}, {{4{ip[i*20+19]}}, ip[i*20 +: 20]},
+                {{4{qe[i*20+19]}}, qe[i*20 +: 20]}, {{4{ie[i*20+19]}}, ie[i*20 +: 20]}};
 
-    assign cap_start = wr && (addr == A_CTRL) && rx_byte[0];
-    assign cap_next  = tx_taken && loaded_capdata;
+    // frozen when a frame starts, so a dump mid-read can't tear it
+    logic [ALL_BYTES*8-1:0] all_snap = '0;
+    always_ff @(posedge clk)
+        if (rx_first) all_snap <= all_live;
+
+    // Which byte of the burst goes out next. Byte 0 is picked on the header byte (rx_first),
+    // every later byte on the rx_valid of the byte before it.
+    logic [7:0] all_ptr = '0;
+    always_ff @(posedge clk)
+        if (rx_first)                                                    all_ptr <= 8'd1;
+        else if (rx_valid && addr == A_ALLRES && all_ptr != 8'hFF)      all_ptr <= all_ptr + 1'b1;
+
+    wire [7:0]             all_idx = rx_first ? 8'd0 : all_ptr;
+    wire [ALL_BYTES*8-1:0] all_rd  = rx_first ? all_live : all_snap;
 
     // ---------------------------------------------------------------- measurement latch
     // On meas_tick, every channel's code position is copied on the same clock edge.
@@ -233,6 +273,31 @@ module regs #(
     always_ff @(posedge clk)
         if (rx_first) meas_snap <= meas;
 
+    wire [MEAS_BYTES*8-1:0] meas_rd  = rx_first ? meas : meas_snap;
+    wire [6:0]              meas_idx = rd_addr - A_MEAS;
 
+    // ---------------------------------------------------------------- read mux
+    always_comb begin
+        if (rd_addr >= A_RESULTS && rd_addr <= A_DUMPCNT) begin
+            tx_byte = results[res_idx*8 +: 8];               // byte number res_idx
+        end else if (rd_addr >= A_MEAS && rd_addr <= A_MEAS_END) begin
+            tx_byte = meas_rd[meas_idx*8 +: 8];
+        end else if (rd_addr == A_ALLRES) begin
+            tx_byte = (32'(all_idx) < ALL_BYTES) ? all_rd[all_idx*8 +: 8] : 8'h00;
+        end else begin
+            case (rd_addr)
+                A_ID:        tx_byte = 8'h5A;
+                A_STATUS:    tx_byte = {6'b0, cap_busy, ld};
+                A_CAPDATA:   tx_byte = cap_rdata;
+                A_DUMPFLAGS: tx_byte = 8'(dump_flags);
+                A_NCH:       tx_byte = 8'(NCH);
+                A_CH_SEL:    tx_byte = {5'b0, sel};
+                default:     tx_byte = 8'h00;
+            endcase
+        end
+    end
+
+    assign cap_start = wr && (addr == A_CTRL) && rx_byte[0];
+    assign cap_next  = tx_taken && loaded_capdata;
 
 endmodule

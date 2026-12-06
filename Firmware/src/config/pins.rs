@@ -38,6 +38,7 @@ pub struct FpgaPins {
     // User I/O
     pub reset: Peri<'static, PC11>,
     pub irq: Peri<'static, PC10>,
+    pub irq_exti: Peri<'static, EXTI10>, // PC10's EXTI line, so the MCU can wait on IRQ
     // MCU <-> FPGA SPI bus (SPI1)
     pub spi: Peri<'static, SPI1>,
     pub sck: Peri<'static, PG11>,
@@ -78,6 +79,7 @@ impl Board {
                 cfg2: p.PD9,
                 reset: p.PC11,
                 irq: p.PC10,
+                irq_exti: p.EXTI10,
                 spi: p.SPI1,
                 sck: p.PG11,
                 miso: p.PG9,

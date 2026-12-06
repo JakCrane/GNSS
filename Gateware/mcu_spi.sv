@@ -59,14 +59,17 @@ module mcu_spi (
         end else if (sck_rise) begin
             rx_sr <= rx_next;
             bit_cnt <= bit_cnt + 1'b1;
+            // MISO moves on to the next bit as soon as we see the rising edge the MCU just
+            // sampled on, not on the falling edge: seeing an edge takes 2-3 clocks (122-183 ns),
+            // and at 4 MHz SCK the MCU's next sample is only 125 ns after the falling edge but
+            // 250 ns after the rising one. (Mode 0 timing still holds: the MCU has long since
+            // sampled when MISO changes.)
             if (bit_cnt == 3'd7) begin
                 sh_out <= tx_byte;
                 first_byte <= 1'b0;
+            end else begin
+                sh_out <= {sh_out[6:0], 1'b0};
             end
-
-        end else if (sck_fall && bit_cnt != 3'd0) begin
-            sh_out <= {sh_out[6:0], 1'b0};
-
         end
     end
 

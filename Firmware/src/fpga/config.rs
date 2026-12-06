@@ -1,4 +1,7 @@
 use embassy_stm32::gpio::{Input, Level, Output, OutputOpenDrain, Pull, Speed};
+use embassy_stm32::exti::{self, ExtiInput};
+use embassy_stm32::mode::Async;
+use embassy_stm32::{bind_interrupts, interrupt};
 use embassy_time::{Duration, Instant, Timer};
 use embassy_stm32::mode::Blocking;
 use embassy_stm32::spi::{self, Spi};
@@ -12,6 +15,8 @@ const REG_CAP_CTRL:  u8 = 0x02;   // write bit 0 = 1: start a capture
 const REG_CAP_DATA:  u8 = 0x03;   // each read = next captured byte
 const REG_DUMPFLAGS: u8 = 0x04;   // bit i = channel i dumped since last read; reading clears
 const REG_NCH:       u8 = 0x05;   // number of channels in this bitstream
+const REG_ALLRES:    u8 = 0x06;   // streaming read: every channel's 19 result bytes, ch0 first (clears dump flags)
+const REG_NCO_ALL:   u8 = 0x07;   // streaming write: [mask] then code(4) carr(4) per channel
 const REG_CH_SEL:    u8 = 0x0F;   // which channel 0x10..0x32 refer to
 const REG_CH_CTRL:   u8 = 0x10;   // then PRN (0x11), code fword (0x12..15), carrier fword (0x16..19)
 const REG_CODE:      u8 = 0x12;   // code fword, then carrier fword
@@ -30,12 +35,24 @@ const SPI_WRITE_BIT: u8 = 0x80;  // header bit 7 = 1: write
 /// Bytes in one correlator snapshot (REG_RESULTS..=REG_DUMPCNT).
 pub const RESULTS_BYTES: usize = 19;
 
+/// Most channels a bitstream can have (regs.sv: sel is 3 bits).
+pub const MAX_CH: usize = 8;
+/// Longest SPI frame: header + every channel's results (152 bytes at 8 channels).
+const MAX_FRAME: usize = 1 + MAX_CH * RESULTS_BYTES;
+/// Fastest SPI clock the FPGA can follow: it oversamples SCK with its 16.368 MHz clock, and
+/// spotting an edge takes 2-3 of those clocks (simulated: 4 MHz works, 8 MHz doesn't).
+const SPI_MAX_HZ: u32 = 4_000_000;
+
+bind_interrupts!(struct Irqs {
+    EXTI15_10 => exti::InterruptHandler<interrupt::typelevel::EXTI15_10>;
+});
+
 pub struct Fpga {
     programn: OutputOpenDrain<'static>, // PB13, has a 4.7k pull-up
     initn: Input<'static>,              // PB12
     done: Input<'static>,               // PB14
     cfg: [Output<'static>; 3],          // PB15, PD8, PD9
-    irq: Input<'static>,                // PC10
+    irq: ExtiInput<'static, Async>,     // PC10: FPGA mcu_irq, high while any channel has an unread dump
     // Blocking SPI: for 2-20 byte transfers DMA setup cost more than it saved (tested).
     // The functions using it stay `async`, which costs nothing and leaves the door open.
     spi: Spi<'static, Blocking, spi::mode::Master>,
@@ -47,7 +64,7 @@ impl Fpga {
     /// off the flash bus until we deliberately boot it.
     pub fn new(pins: FpgaPins) -> Self {
         let mut spi_cfg = spi::Config::default();
-        spi_cfg.frequency = Hertz(2_000_000);
+        spi_cfg.frequency = Hertz(SPI_MAX_HZ);
         spi_cfg.mode = spi::MODE_0;
         spi_cfg.miso_pull = Pull::Down;
 
@@ -60,7 +77,7 @@ impl Fpga {
                 Output::new(pins.cfg1, Level::Low, Speed::Low),
                 Output::new(pins.cfg2, Level::Low, Speed::Low)
             ],
-            irq: Input::new(pins.irq, Pull::Down),
+            irq: ExtiInput::new(pins.irq, pins.irq_exti, Pull::Down, Irqs),
             spi: {
                 let mut s = Spi::new_blocking(pins.spi, pins.sck, pins.mosi, pins.miso, spi_cfg);
                 // An empty embassy transfer sets 8-bit frames and enables the SPI, which
@@ -109,7 +126,7 @@ impl Fpga {
     }
 
     pub async fn read_regs(&mut self, addr: u8, out: &mut [u8]) -> Result<(), spi::Error> {
-        let mut buf = [0u8; 33];
+        let mut buf = [0u8; MAX_FRAME];
         let n = out.len() + 1;
         buf[0] = addr & SPI_READ_MASK; // msb 0 = read (safeguard)
         self.command(&mut buf[..n]).await?;
@@ -118,7 +135,7 @@ impl Fpga {
     }
 
     pub async fn write_regs(&mut self, addr: u8, data: &[u8]) -> Result<(), spi::Error> {
-        let mut buf = [0u8; 33];
+        let mut buf = [0u8; MAX_FRAME];
         let n = data.len() + 1;
         buf[0] = addr | SPI_WRITE_BIT;
         buf[1..n].copy_from_slice(data);
@@ -184,8 +201,11 @@ impl Fpga {
     }
 
     /// Change the MCU<->FPGA SPI clock (the H7 divides its 64 MHz kernel clock by a
-    /// power of two, so 2, 4 or 8 MHz are exact).
+    /// power of two, so 1, 2 or 4 MHz are exact). Above 4 MHz the FPGA can't keep up.
     pub fn set_spi_hz(&mut self, hz: u32) -> Result<(), ()> {
+        if hz > SPI_MAX_HZ {
+            return Err(());
+        }
         let mut cfg = self.spi.get_current_config();
         cfg.frequency = Hertz(hz);
         self.spi.set_config(&cfg)
@@ -209,6 +229,25 @@ impl Fpga {
         }
         let _ = self.select(0).await;
         (bad_id, bad_sel)
+    }
+
+    /// Wait until at least one channel has an unread dump (the FPGA's mcu_irq line).
+    /// Returns at once if one is already waiting.
+    pub async fn wait_irq(&mut self) {
+        self.irq.wait_for_high().await;
+    }
+
+    /// Every channel's correlators in one SPI frame (out.len() = RESULTS_BYTES * channels),
+    /// channel 0 first, each in the 0x20..0x32 layout. Also clears the dump flags / IRQ.
+    pub async fn read_all_results(&mut self, out: &mut [u8]) -> Result<(), spi::Error> {
+        self.read_regs(REG_ALLRES, out).await
+    }
+
+    /// New NCO words for several channels in one SPI frame. buf = [mask, then for each
+    /// channel 0..n: code fword (4, LE), carrier fword (4, LE)]; only channels whose mask
+    /// bit is set change, all on the same FPGA clock at the end of the frame.
+    pub async fn write_all_nco(&mut self, buf: &[u8]) -> Result<(), spi::Error> {
+        self.write_regs(REG_NCO_ALL, buf).await
     }
 
     /// Poll until at least one channel has dumped; returns which ones.
@@ -280,12 +319,7 @@ impl Fpga {
 
     pub async fn read_correlators_raw(&mut self, s: &mut [u8; RESULTS_BYTES]) -> Result<Correlators, spi::Error> {
         self.read_regs(REG_RESULTS, s).await?;
-        Ok(Correlators {
-            ie: i24(&s[0..]),  qe: i24(&s[3..]),
-            ip: i24(&s[6..]),  qp: i24(&s[9..]),
-            il: i24(&s[12..]), ql: i24(&s[15..]),
-            dumps: s[18],
-        })
+        Ok(Correlators::parse(s))
     }
 
     pub async fn read_correlators(&mut self) -> Result<Correlators, spi::Error> {
@@ -354,7 +388,8 @@ pub(crate) const F_IF: f64 = 4.092e6;
 pub(crate) const CHIP_RATE: f64 = 1.023e6;
 pub(crate) const F_L1: f64 = 1575.42e6;
 
-fn fword(f_hz: f64) -> u32 {
+/// Frequency (Hz) -> 32-bit NCO frequency word at the 16.368 MHz sample clock.
+pub(crate) fn fword(f_hz: f64) -> u32 {
     (f_hz / FS * 4294967296.0 + 0.5) as u32
 }
 
@@ -368,6 +403,19 @@ pub struct Correlators {
     pub ip: i32, pub qp: i32,
     pub il: i32, pub ql: i32,
     pub dumps: u8,
+}
+
+impl Correlators {
+    /// One channel's 19 result bytes (6 x int24 LE + dump count), as read from
+    /// 0x20..0x32 or one channel's slice of the 0x06 burst.
+    pub fn parse(s: &[u8]) -> Self {
+        Correlators {
+            ie: i24(&s[0..]),  qe: i24(&s[3..]),
+            ip: i24(&s[6..]),  qp: i24(&s[9..]),
+            il: i24(&s[12..]), ql: i24(&s[15..]),
+            dumps: s[18],
+        }
+    }
 }
 
 pub enum CaptureErr { Spi, Timeout }

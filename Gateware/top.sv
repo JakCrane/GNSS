@@ -4,7 +4,7 @@ module top (
     input logic mcu_sck, mcu_cs, mcu_mosi,
     output logic mcu_miso,
     
-    // output logic mcu_irq,
+    output logic mcu_irq,          // high while any channel has an unread dump (pin 23 -> MCU PC10)
     output logic rf_shdn_n,
     output logic rf_idle_n,
     input logic rf_ld,
@@ -58,7 +58,7 @@ module top (
         .tx_taken  (tx_taken)
     );
 
-    localparam int NCH = 4;                     // tracking channels
+    localparam int NCH = 8;                     // tracking channels (1..8; firmware NCH must match)
 
     wire signed [2:0] sample = i1_sync ? (i0_sync ?  3'sd3 :  3'sd1)
                                    : (i0_sync ? -3'sd3 : -3'sd1);
@@ -123,6 +123,7 @@ module top (
         .code_phase     (code_phase),
 
         .tx_byte        (tx_byte),
+        .irq            (mcu_irq),
         
         // Things MCU control through regs
         .cap_start      (cap_start),
@@ -147,9 +148,3 @@ module top (
 
 
 endmodule
-
-//  todo 
-//      C/A genertor
-//      code nco
-//      carrier nco and mixer
-//      correlators

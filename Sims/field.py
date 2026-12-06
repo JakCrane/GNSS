@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Outdoor test in one command: run it, wait, read the verdict.
 
-    python3 field.py                 # ~10 min: 5 min DLL recording + 3 min live PLL
+    python3 field.py                 # ~12 min: ~1 min setup, 5 min DLL recording, 3 min live PLL,
+                                     # then ~20 s per channel of offline decoding
     python3 field.py --pll-secs 300  # longer live PLL test
 
 What it does:
-  1. checks the board is there and running the 4-channel firmware
-  2. runs track.py: capture, acquire, search + track up to 4 satellites,
+  1. checks the board is there, booted, and how many channels it has ("nch:", 8 now)
+  2. runs track.py: capture, acquire, search + track one satellite per channel,
      DLL-only recording for --dll-secs, then live DLL+PLL for --pll-secs
   3. prints a verdict per channel:
        DLL  - did |P| stay up (code held) for the whole DLL stage?
