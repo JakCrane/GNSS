@@ -1,0 +1,7 @@
+bit_index  ms_index  inverted  subframe_id  tow_count  gps_time_of_next_subframe
+       93      1869         0            1       8891  Sun 14:49:06
+      393      7869         0            2       8892  Sun 14:49:12
+      693     13869         0            3       8893  Sun 14:49:18
+      993     19869         0            4       8894  Sun 14:49:24
+     1293     25869         0            5       8895  Sun 14:49:30
+     1593     31869         0            1       8896  Sun 14:49:36
