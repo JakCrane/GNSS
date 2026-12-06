@@ -1,0 +1,11 @@
+phase                 GPS trk  used  C/N0 | GAL trk  used  C/N0 | fix %
+2.5 MHz (default)       3.0   2.0  41.5 |    1.0   1.0  31.1 |   51
+
+mean C/N0 per satellite and phase (dB-Hz):
+  E12   31.1      -      -
+  E33   31.1      -      -
+  G02   44.5      -      -
+  G03   31.8      -      -
+  G08   44.9      -      -
+  G27   40.1      -      -
+  G32   37.0      -      -
