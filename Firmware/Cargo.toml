@@ -10,7 +10,7 @@ bench = false
 
 [dependencies]
 embassy-stm32 = { version = "0.6.0", features = ["stm32h743zi", "time-driver-any", "memory-x", "exti", "unstable-pac"] }
-embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread"] }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
 embassy-time = "0.5.1"
 embassy-usb = "0.6.0"
 embassy-futures = "*"
@@ -20,9 +20,14 @@ heapless = "0.8"
 static_cell = "2"
 embassy-sync = "0.8.0"
 libm = "0.2"
+nav = { path = "nav" }
 
 [profile.release]
 debug = 2
 lto = true
 opt-level = "s"
 codegen-units = 1
+
+# The navigation maths (FFTs for acquisition, the solver) wants speed, not size.
+[profile.release.package.nav]
+opt-level = 3

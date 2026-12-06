@@ -34,6 +34,15 @@ pub enum Cmd {
     FlipCarrierSign,
     SpiSpeed { mhz: u32 },
     SpiTest { n: u32 },
+    /// auto on: the board finds, tracks and fixes on its own and prints NMEA (the default
+    /// at power-up). auto off: channels only move on ch / srch / trk (track.py), and the
+    /// raw 1 ms stream, status and meas lines come back. ch, srch, trk and cap switch
+    /// auto off by themselves.
+    Auto { on: bool },
+    /// cand <prn> <doppler> [force]: (auto mode, for testing) offer the channel manager a
+    /// satellite as if acquisition had found it; with "force" it is tracked whatever the
+    /// code search finds (on noise: exercises tracking, nav and loss handling).
+    Cand { prn: u8, doppler: f32, force: bool },
 }
 
 pub static CMDS: Channel<CriticalSectionRawMutex, Cmd, 4> = Channel::new();
@@ -54,6 +63,19 @@ async fn handle(line: &str) {
             }
         }
         Some("cap") => CMDS.send(Cmd::Capture).await,
+        Some("cand") => {
+            let prn = words.next().and_then(|s| s.parse::<u8>().ok());
+            let dop = words.next().and_then(|s| s.parse::<f32>().ok());
+            let force = words.next() == Some("force");
+            if let (Some(prn @ 1..=32), Some(doppler)) = (prn, dop) {
+                CMDS.send(Cmd::Cand { prn, doppler, force }).await;
+            }
+        }
+        Some("auto") => match words.next() {
+            Some("on") => CMDS.send(Cmd::Auto { on: true }).await,
+            Some("off") => CMDS.send(Cmd::Auto { on: false }).await,
+            _ => {}
+        },
         Some("srch") => {
             if let Some(ch) = words.next().and_then(|s| s.parse::<u8>().ok()) {
                 CMDS.send(Cmd::Search { ch }).await;

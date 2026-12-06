@@ -1,0 +1,14 @@
+[package]
+name = "nav"
+version = "0.1.0"
+edition = "2021"
+
+# GPS L1 C/A navigation maths with no hardware in it: acquisition, bit and frame sync,
+# ephemeris, position/velocity solve, NMEA. no_std, so the firmware uses it as-is; it
+# also builds for the PC, where tests/ replays recorded runs through it:
+#     cargo test --release --target x86_64-unknown-linux-gnu
+# (the Firmware/.cargo/config.toml default target is the MCU's)
+
+[dependencies]
+libm = "0.2"
+heapless = "0.8"

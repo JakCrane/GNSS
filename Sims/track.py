@@ -19,6 +19,7 @@ can be post-processed later:
         timing.txt             the board's "loop:" timing reports
         meas.csv               the FPGA measurement latch (10 Hz): code position of every
                                tracked channel on one clock edge -> pseudoranges (position.py)
+        nmea.txt               the board's own fixes ($GPGGA etc.), as its nav task made them
 
 After acquisition it fills channels 0..N-1 in turn: for each, it points the
 channel at the next-strongest acquired PRN ("ch"), runs the board's
@@ -300,6 +301,8 @@ class Logger:
         self.meas.writerow(["t_s", "unix_time", "tick", "ch", "prn", "chip", "phase",
                             "dumps", "mode", "records_so_far"])
         self.last_print = 0.0
+        # the board's own navigation output (NMEA from its nav task), kept for comparison
+        self.nmea_f = open(os.path.join(run_dir, "nmea.txt"), "w")
 
     def set_channel(self, ch: int, prn: int, doppler: float):
         self.chan[ch] = {"prn": prn, "doppler": doppler, "mode": "open", "last": None}
@@ -359,6 +362,10 @@ class Logger:
                                     chip, phase, dumps, c["mode"], recs])
             self.meas_f.flush()
             return line
+        if line.startswith("$"):
+            self.nmea_f.write(f"{time.time() - self.t0:8.1f}  {line}\n")
+            self.nmea_f.flush()
+            return line
         if line.startswith("loop:"):
             self.timing_f.write(f"{time.time() - self.t0:8.1f}  {line}\n")
             self.timing_f.flush()
@@ -388,6 +395,7 @@ class Logger:
         self.csv_f.close()
         self.timing_f.close()
         self.meas_f.close()
+        self.nmea_f.close()
         print()
         for (ch, mode), seg in sorted(self.segs.items()):
             seg.close()
@@ -477,6 +485,10 @@ def main() -> None:
         ser.dtr = True
         s = FastLines(ser)
         board_nch = read_nch(s)
+        # The board starts in auto mode (finds satellites itself, prints NMEA); this script
+        # drives the channels, so switch that off first (older firmware just ignores it).
+        s.write(b"auto off\r\n")
+        time.sleep(0.3)
         nch = args.nch or board_nch or 4                    # 4: firmware too old to say
         if board_nch and nch > board_nch:
             sys.exit(f"--nch {nch} but the board only has {board_nch} channels")

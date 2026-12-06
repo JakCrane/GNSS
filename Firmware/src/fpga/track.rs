@@ -101,6 +101,20 @@ impl Tracker {
         self.ms += 1;
     }
 
+    /// True once the FLL stage is over and the Costas PLL runs (bits are valid from here).
+    pub fn in_pll(&self) -> bool { self.carrier_loop && self.ms >= FLL_MS }
+
+    /// Move the carrier loop to `doppler` and pull in again from the FLL stage. Used to
+    /// get out of a false lock: a PLL 500 Hz off sees the phase turn 180 deg per dump,
+    /// which a Costas loop takes for data bits (the FLL's atan aliases at +-250 Hz).
+    pub fn restart_carrier(&mut self, doppler: f64) {
+        self.doppler = doppler;
+        self.carr_out = doppler;
+        self.prev = None;
+        self.lock = 0.0;
+        self.ms = 0;
+    }
+
     /// Code rate is carrier-aided: follows the tracked Doppler plus the DLL's nudge.
     pub fn code_hz(&self) -> f64 { CHIP_RATE * (1.0 + self.doppler / F_L1) + self.code_corr }
     pub fn carr_hz(&self) -> f64 { F_IF + self.carr_out }

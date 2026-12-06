@@ -158,6 +158,18 @@ impl Fpga {
         }
     }
 
+    /// Start a capture without waiting for it (see `capture_busy`).
+    pub async fn capture_start(&mut self) -> Result<(), spi::Error> {
+        self.write_regs(REG_CAP_CTRL, &[CAP_START]).await
+    }
+
+    /// Is a capture still being recorded?
+    pub async fn capture_busy(&mut self) -> Result<bool, spi::Error> {
+        let mut status = [0u8; 1];
+        self.read_regs(REG_STATUS, &mut status).await?;
+        Ok(status[0] & STATUS_CAP_BUSY != 0)
+    }
+
     pub async fn capture_read(&mut self, out: &mut [u8]) -> Result<(), spi::Error> {
         self.read_regs(REG_CAP_DATA, out).await
     }
