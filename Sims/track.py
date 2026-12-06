@@ -22,10 +22,12 @@ can be post-processed later:
 
 After acquisition it fills channels 0..N-1 in turn: for each, it points the
 channel at the next-strongest acquired PRN ("ch"), runs the board's
-code-phase search ("srch"), and starts the DLL ("trk") straight away if the
-search peak clearly beats the noise; otherwise it tries the next PRN on that
-channel. After --dll-secs it closes the carrier loop on every channel
-("trk <n> pll").
+code-phase search ("srch") and starts the DLL ("trk"). Every channel gets used:
+a PRN whose search peak is weak (below --min-ratio) is only passed over while
+there are more PRNs left than free channels - otherwise it is tracked anyway,
+since an idle channel costs as much as one tracking noise, and a satellite
+that isn't really there simply never decodes (no bit sync, no parity).
+After --dll-secs it closes the carrier loop on every channel ("trk <n> pll").
 
 Usage:
     python3 track.py [port] [--prn N [N ...]] [--doppler HZ] [--nch N] [--secs S]
@@ -33,7 +35,8 @@ Usage:
 
     --prn N ...   use these PRNs (in this order) instead of the strongest found
     --doppler HZ  Doppler for any --prn that acquisition didn't find
-    --min-ratio R search ratio needed to start tracking (default 8; noise gives ~4-5)
+    --min-ratio R search ratio below which a PRN is passed over while there are spare
+                  PRNs (default 5; noise gives ~3 with the 5 ms search dwell)
     --nch N       channels to use (default: what the board reports, "nch:")
     --secs S      stop logging after S seconds (default: until Ctrl-C)
     --out DIR     parent folder for runs (default: runs)
@@ -45,8 +48,8 @@ Usage:
 Default (field run): python3 track.py
     = capture, acquire, up to one satellite per board channel (8) searched +
       tracked, 5 min DLL-only recording, then live DLL+PLL on all of them until Ctrl-C.
-    Each code search takes ~6 s; the channels already tracking keep tracking
-    meanwhile, so filling 8 channels takes ~50 s.
+    Each code search takes ~12 s; the channels already tracking keep tracking
+    meanwhile, so filling 8 channels takes ~1.5-2 min.
     If the PLL runs away:  python3 track.py --dll-secs 10 --flip-csign
 """
 import argparse
@@ -63,8 +66,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from acquire import (FS, F_IF, SAMPLES_PER_MS, CODE_LEN, DOPPLER_MAX,   # noqa: E402
                      DOPPLER_STEP, THRESHOLD, ca_code, load, acquire)
 
-SEARCH_TIMEOUT = 60      # s; a full search takes ~6 s
-SEARCH_MIN_RATIO = 8.0   # noise alone gives ~4-5
+SEARCH_TIMEOUT = 60      # s; a full search takes ~12 s (2046 steps x 6 dumps)
+SEARCH_MIN_RATIO = 5.0   # noise alone gives ~3 with the 5 ms dwell (was ~4-5 with 2 ms)
 
 # Status line, channel-tagged:
 #   "c2 E   123,   -45  P  6789,  -12  L   101,   22  d=17"
@@ -418,7 +421,7 @@ def point(s, log, ch: int, prn: int, doppler: float) -> bool:
 def search(s, log, ch: int):
     """Code-phase search on one channel. Returns (ratio, raw line) or (None, None)."""
     s.write(f"srch {ch}\r\n".encode())
-    print(f"  searching code phase on ch{ch} (~6 s; other channels keep tracking)...")
+    print(f"  searching code phase on ch{ch} (~12 s; other channels keep tracking)...")
     line = wait_for(s, log, "search:", SEARCH_TIMEOUT)
     if line is None:
         return None, None
@@ -450,7 +453,7 @@ def main() -> None:
     ap.add_argument("--prn", type=int, nargs="+")
     ap.add_argument("--doppler", type=float)
     ap.add_argument("--min-ratio", type=float, default=SEARCH_MIN_RATIO,
-                    help="search ratio needed to start tracking (0 = always; for bench tests)")
+                    help="search ratio below which a PRN is passed over while spare PRNs remain")
     ap.add_argument("--nch", type=int)
     ap.add_argument("--secs", type=float)
     ap.add_argument("--out", default="runs")
@@ -508,7 +511,8 @@ def main() -> None:
             s.write(b"csign\r\n")
             print(wait_for(s, log, "csign:", 3) or "no 'csign:' reply")
 
-        # Fill channels 0..nch-1: point, search, and track straight away on a good peak.
+        # Fill channels 0..nch-1: point, search, track. A weak peak is passed over only
+        # while there are spare candidates; otherwise it's tracked anyway (fills every channel).
         tracked = []                                           # (ch, prn, doppler, ratio)
         first_pll = args.pll and not args.dll_secs
         with open(os.path.join(run_dir, "search.txt"), "w") as slog:
@@ -524,9 +528,12 @@ def main() -> None:
                     slog.flush()
                     if ratio is None:
                         sys.exit("no 'search:' reply - is the firmware up to date?")
+                    spare = len(queue) > nch - ch - 1     # more PRNs left than channels left
                     if ratio < args.min_ratio:
-                        print(f"  ratio {ratio:.1f} < {args.min_ratio}: no clear peak, next PRN")
-                        continue
+                        if spare:
+                            print(f"  ratio {ratio:.1f} < {args.min_ratio}: weak peak, trying the next PRN")
+                            continue
+                        print(f"  ratio {ratio:.1f} < {args.min_ratio}: weak peak, tracking anyway (no spare PRNs)")
                     if not start_tracking(s, log, ch, first_pll):
                         sys.exit("board never echoed 'trk:' - is the firmware up to date?")
                     tracked.append((ch, prn, doppler, ratio))

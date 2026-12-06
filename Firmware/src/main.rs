@@ -153,7 +153,7 @@ async fn main(spawner: Spawner) {
                     c.trk = None;
                     // Doesn't block: the tracking pass steps the search one dump at a time
                     // (see Search), so the other channels keep tracking meanwhile. The
-                    // "search:" line goes out when it finishes (~6 s).
+                    // "search:" line goes out when it finishes (~12 s).
                     if let Some(old) = search.take() {
                         let mut l: String<48> = String::new();
                         let _ = write!(l, "search: n={} aborted\r\n", old.ch);
@@ -323,7 +323,7 @@ const STREAM_BYTES: usize = 10 * STREAM_REC;
 /// go once round the code period, then slew forward to the strongest step.
 const SEARCH_STEP: u16 = 8;                      // samples: half a chip
 const SEARCH_N: u16 = 16368 / SEARCH_STEP;       // 2046 steps = one full code period
-const SEARCH_DWELL: u8 = 2;                      // dumps summed per step
+const SEARCH_DWELL: u8 = 5;                      // dumps summed per step: 2046 x 6 ms = ~12 s a search
 
 struct Search {
     ch: u8,
