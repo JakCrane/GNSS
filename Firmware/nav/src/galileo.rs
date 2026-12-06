@@ -40,6 +40,66 @@ pub fn chip(prn: u8, data: bool, k: usize) -> u8 {
 /// E1-C secondary code (CS25), one chip per 4 ms primary period.
 pub const CS25: u32 = 0b0011100000001010110110010;
 
+// ------------------------------------------------------------------ false-lock check
+/// CS25 chip `i` (0..25) as +1 / -1 (first chip = MSB of CS25, logic 0 -> +1).
+fn cs25(i: usize) -> i32 {
+    if (CS25 >> (24 - (i % 25))) & 1 == 0 { 1 } else { -1 }
+}
+
+/// What the pilot's signs say about the carrier loop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lock { Good, False, Unsure }
+
+/// Galileo false-lock check. With 4 ms dumps a Costas loop can settle 125 Hz off: the
+/// phase then turns 180 deg every dump, which a Costas loop takes for sign flips and keeps
+/// "locked" on, but every symbol is scrambled. The pilot tells them apart: locked
+/// properly, the sign of its prompt follows the 25-chip secondary code (CS25), up to one
+/// overall sign and an unknown start; locked 125 Hz off, it follows CS25 with every other
+/// dump flipped. Fed one dump at a time; decides every WINDOW consecutive dumps.
+pub struct LockCheck {
+    signs: u64,          // bit i = 1 if dump i of the window had I_P < 0
+    n: usize,
+    last_k: Option<u64>,
+}
+
+impl LockCheck {
+    pub const WINDOW: usize = 50;              // 200 ms, two CS25 periods
+
+    pub fn new() -> Self { Self { signs: 0, n: 0, last_k: None } }
+
+    /// One dump (grid index k, pilot I_P). A gap starts the window over.
+    pub fn push(&mut self, k: u64, ip: i32) -> Option<Lock> {
+        if self.last_k.is_some_and(|l| l + 1 != k) { self.n = 0; self.signs = 0; }
+        self.last_k = Some(k);
+        if ip < 0 { self.signs |= 1 << self.n; } else { self.signs &= !(1 << self.n); }
+        self.n += 1;
+        if self.n < Self::WINDOW { return None; }
+        self.n = 0;
+        let p = |i: usize| if self.signs >> i & 1 == 1 { -1 } else { 1 };
+        let (mut good, mut bad) = (0i32, 0i32);
+        for start in 0..25 {
+            let (mut c0, mut c1) = (0i32, 0i32);
+            for i in 0..Self::WINDOW {
+                let x = p(i) * cs25(start + i);
+                c0 += x;
+                c1 += if i % 2 == 0 { x } else { -x };
+            }
+            good = good.max(c0.abs());
+            bad = bad.max(c1.abs());
+        }
+        // a clean match agrees on >= 80% of dumps (|c| >= 30 of 50); the other pattern
+        // then sits well below it
+        let w = Self::WINDOW as i32;
+        Some(if bad >= w * 6 / 10 && bad > good + w / 5 { Lock::False }
+             else if good >= w * 6 / 10 && good > bad + w / 5 { Lock::Good }
+             else { Lock::Unsure })
+    }
+}
+
+impl Default for LockCheck {
+    fn default() -> Self { Self::new() }
+}
+
 // ------------------------------------------------------------------ CRC-24Q
 /// CRC-24Q (poly 0x1864CFB, init 0, MSB first) over `n` bits taken MSB-first from `bits`.
 pub fn crc24q(bits: &[u8], n: usize) -> u32 {
@@ -328,6 +388,33 @@ impl Inav {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lcg(seed: &mut u32) -> u32 { *seed = seed.wrapping_mul(1103515245).wrapping_add(12345); *seed >> 16 }
+
+    /// Pilot signs from a good lock, a 125 Hz false lock, and noise, with sign errors.
+    #[test]
+    fn lock_check_tells_good_from_false_lock() {
+        let mut seed = 7u32;
+        for (kind, err_pct) in [(0, 0), (0, 10), (0, 20), (1, 0), (1, 10), (1, 20), (2, 50)] {
+            let mut lc = LockCheck::new();
+            let start = 13;
+            let mut verdicts = vec![];
+            for k in 0..500u64 {
+                let mut s = cs25(start + k as usize);
+                if kind == 1 && k % 2 == 1 { s = -s; }
+                if kind == 2 { s = if lcg(&mut seed) & 1 == 0 { 1 } else { -1 }; }
+                if (lcg(&mut seed) % 100) < err_pct { s = -s; }
+                let ip = -1000 * s;                     // Costas: either overall sign
+                if let Some(v) = lc.push(k + 100, ip) { verdicts.push(v); }
+            }
+            let want = [Lock::Good, Lock::False, Lock::Unsure][kind];
+            let right = verdicts.iter().filter(|&&v| v == want).count();
+            println!("kind {kind} errors {err_pct}%: {right}/{} windows say {:?}", verdicts.len(), want);
+            let opposite = [Lock::False, Lock::Good, Lock::False][kind];
+            assert!(verdicts.iter().all(|&v| v != opposite), "never the wrong verdict");
+            if err_pct <= 10 { assert!(right >= verdicts.len() - 1); }
+        }
+    }
 
     #[test]
     fn crc24q_check_value() {

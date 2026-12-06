@@ -36,6 +36,7 @@ fn csv(p: &PathBuf) -> Vec<BTreeMap<String, String>> {
 }
 
 pub struct Out {
+    pub pred_err: Vec<(u8, f64, f64)>,      // (PRN, code error chips, Doppler error Hz)
     pub fixes: Vec<nav::solve::Fix>,
     pub rx: Receiver,
     pub false_locks: [u32; NCH],
@@ -65,7 +66,9 @@ fn replay(name: &str, mode: &str, setup: impl Fn(&mut Receiver)) -> Option<Out> 
         phase: r["phase"].parse().unwrap(), dumps: r["dumps"].parse().unwrap(),
         recs: r["records_so_far"].parse().unwrap(),
     }).collect();
-    let mut out = Out { fixes: vec![], rx: Receiver::new(), false_locks: [0; NCH], nmea: vec![] };
+    let mut out = Out { pred_err: vec![], fixes: vec![], rx: Receiver::new(), false_locks: [0; NCH], nmea: vec![] };
+    let mut pending: Vec<nav::receiver::Pred> = vec![];
+    let prns: Vec<(usize, u8)> = chans.iter().map(|c| (c["ch"].parse().unwrap(), c["prn"].parse().unwrap())).collect();
     let mut feed = |ch: usize, upto: usize, rx: &mut Receiver, fl: &mut [u32; NCH], fronts: &mut Vec<Front>,
                     pos: &mut [usize; NCH], dop: &mut [f64; NCH]| {
         while pos[ch] < upto.min(recs[ch].len()) {
@@ -80,10 +83,11 @@ fn replay(name: &str, mode: &str, setup: impl Fn(&mut Receiver)) -> Option<Out> 
     };
     let mut i = 0;
     let mut ticks = 0;
+    let mut ticks_seen: u32 = 0;
     while i < rows.len() {
         let mut j = i;
         while j < rows.len() && rows[j].t_s == rows[i].t_s { j += 1; }
-        let mut ep = MeasEpoch { ch: [None; NCH] };
+        let mut ep = MeasEpoch { ch: [None; NCH], tick_id: ticks_seen };
         for r in &rows[i..j] {
             feed(r.ch, r.recs, &mut rx, &mut out.false_locks, &mut fronts, &mut pos, &mut doppler);
             if let Some(k) = fronts[r.ch].tick_k(r.dumps) {
@@ -91,7 +95,23 @@ fn replay(name: &str, mode: &str, setup: impl Fn(&mut Receiver)) -> Option<Out> 
                                             doppler: doppler[r.ch], cn0: fronts[r.ch].cn0 });
             }
         }
+        // aiding check: predictions made 1 s ago for this tick vs what was measured
+        for p in pending.iter().filter(|p| p.tick_id == ticks_seen) {
+            if let Some(&(ch, _)) = prns.iter().find(|x| x.1 == p.prn) {
+                if let Some(mc) = ep.ch[ch] {
+                    let meas = mc.chip as f64 + mc.phase as f64 / 65536.0 - nav::receiver::PROMPT_LAG_CHIPS;
+                    let mut e = meas - p.pos_chips;
+                    e -= (e / 1023.0).round() * 1023.0;
+                    out.pred_err.push((p.prn, e, mc.doppler - p.doppler));
+                }
+            }
+        }
+        pending.retain(|p| p.tick_id > ticks_seen);
+        ticks_seen += 1;
         if let Some(f) = rx.on_meas(&ep) {
+            if ticks_seen % 50 == 0 {
+                rx.predictions(ticks_seen + 9, 0.0, |p| if !p.gal { pending.push(p) });
+            }
             out.fixes.push(f);
             ticks += 1;
             if ticks % 10 == 0 && out.nmea.len() < 60 {
@@ -163,6 +183,16 @@ fn r152641_dll_full_pipeline_and_nmea() {
         let spd = median(o.fixes.iter().filter_map(|f| f.vel_enu).map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).collect());
         println!("doppler sign {sign:+}: {} fixes (with iono), median {lat:.6} {lon:.6} h {h:.1}, median |v| {spd:.2} m/s, leap {}, iono {}",
                  o.fixes.len(), o.rx.leap_seconds(), o.rx.iono().is_some());
+        if sign > 0.0 {
+            // aiding: code position / Doppler predicted 1 s ahead vs measured
+            let mut ce: Vec<f64> = o.pred_err.iter().map(|e| e.1.abs()).collect();
+            let mut de: Vec<f64> = o.pred_err.iter().map(|e| e.2.abs()).collect();
+            ce.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            de.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("aiding, 1 s ahead, {} predictions: code error median {:.3} / 95% {:.3} / max {:.3} chips; Doppler error median {:.1} / 95% {:.1} Hz",
+                     ce.len(), ce[ce.len() / 2], ce[ce.len() * 95 / 100], ce[ce.len() - 1], de[de.len() / 2], de[de.len() * 95 / 100]);
+            assert!(ce.len() > 50 && ce[ce.len() * 95 / 100] < 1.0, "code predictions must land inside a +-1 chip window");
+        }
         if sign > 0.0 {
             for l in o.nmea.iter().take(8) { print!("{l}"); }
         }

@@ -20,6 +20,7 @@ pub mod front;
 pub mod nmea;
 pub mod receiver;
 pub mod solve;
+pub mod store;
 pub mod time;
 
 /// Signal constants shared by the modules.

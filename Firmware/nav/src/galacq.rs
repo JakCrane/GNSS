@@ -38,12 +38,13 @@ pub struct CI16 {
     pub im: i16,
 }
 
-/// Scratch memory (~288 KB): two 4 ms blocks x (plain, -125 Hz) spectra as i16, the code
-/// spectrum, a work row and the accumulator.
+/// Scratch memory (~256 KB): two 4 ms blocks x (plain, -125 Hz) spectra as i16, the code
+/// spectrum (i16 too), a work row and the accumulator.
 pub struct GalBuffers {
     pub spec: [[CI16; GN]; 2 * NB],
     pub scale: [f32; 2 * NB],
-    pub code: [C32; GN],
+    pub code: [CI16; GN],
+    pub code_scale: f32,
     pub work: [C32; GN],
     pub acc: [f32; GN],
 }
@@ -52,7 +53,8 @@ impl GalBuffers {
     pub const fn new() -> Self {
         const Z: C32 = C32 { re: 0.0, im: 0.0 };
         const ZI: CI16 = CI16 { re: 0, im: 0 };
-        Self { spec: [[ZI; GN]; 2 * NB], scale: [1.0; 2 * NB], code: [Z; GN], work: [Z; GN], acc: [0.0; GN] }
+        Self { spec: [[ZI; GN]; 2 * NB], scale: [0.0; 2 * NB], code: [ZI; GN], code_scale: 0.0,
+               work: [Z; GN], acc: [0.0; GN] }
     }
 }
 
@@ -92,20 +94,35 @@ pub fn prepare_block(buf: &mut GalBuffers, fft: &Fft8k, cap: &[u8], mean: f32, b
             im += x * s;
         }
         buf.work[m] = C32::new(re, im);
-        let a = -w * (base + n0) as f64;
-        buf.code[m] = C32::new(re, im).mul(C32::new(cos(a) as f32, sin(a) as f32));
     }
-    // (code[] borrowed as the second work row here; the PRN search fills it properly later)
-    for (v, dst) in [(0usize, b), (1, NB + b)] {
-        let row = if v == 0 { &mut buf.work } else { &mut buf.code };
-        fft.forward(row);
-        let mx = row.iter().fold(1e-9f32, |a, c| a.max(c.re.abs()).max(c.im.abs()));
-        let sc = 32000.0 / mx;
-        for (o, c) in buf.spec[dst].iter_mut().zip(row.iter()) {
-            *o = CI16 { re: (c.re * sc) as i16, im: (c.im * sc) as i16 };
+    // the plain spectrum, then (from the same baseband samples, re-mixed) the -125 Hz one
+    fft.forward(&mut buf.work);
+    buf.scale[b] = quantise(&buf.work, &mut buf.spec[b]);
+    for m in 0..GN {
+        let n0 = (m * BLOCK) >> 13;
+        let n1 = ((m + 1) * BLOCK) >> 13;
+        let (mut re, mut im) = (0f32, 0f32);
+        for n in n0..n1 {
+            let x = sample(cap, base + n) - mean;
+            let (c, s) = rot[(base + n) & 15];
+            re += x * c;
+            im += x * s;
         }
-        buf.scale[dst] = 1.0 / sc;
+        let a = -w * (base + n0) as f64;
+        buf.work[m] = C32::new(re, im).mul(C32::new(cos(a) as f32, sin(a) as f32));
     }
+    fft.forward(&mut buf.work);
+    buf.scale[NB + b] = quantise(&buf.work, &mut buf.spec[NB + b]);
+}
+
+/// 16-bit copy of a spectrum with one scale factor (returned).
+fn quantise(row: &[C32; GN], out: &mut [CI16; GN]) -> f32 {
+    let mx = row.iter().fold(1e-9f32, |a, c| a.max(c.re.abs()).max(c.im.abs()));
+    let sc = 32000.0 / mx;
+    for (o, c) in out.iter_mut().zip(row.iter()) {
+        *o = CI16 { re: (c.re * sc) as i16, im: (c.im * sc) as i16 };
+    }
+    1.0 / sc
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -120,6 +137,7 @@ pub struct GalAcq {
 pub struct GalSearch {
     prn: u8,
     d: i32,
+    b: usize,                     // next block of the current bin (one per `step`)
     best: (f32, i32, usize),
     second: f32,
 }
@@ -129,33 +147,39 @@ impl GalSearch {
         for m in 0..GN {
             let k = ((m as f32 + 0.5) * CHIPS / GN as f32) as usize;
             let c = galileo::chip(prn, false, k.min(galileo::CODE_CHIPS - 1));
-            buf.code[m] = C32::new(if c == 0 { 1.0 } else { -1.0 }, 0.0);
+            buf.work[m] = C32::new(if c == 0 { 1.0 } else { -1.0 }, 0.0);
         }
-        fft.forward(&mut buf.code);
-        Self { prn, d: -N_DOP, best: (-1.0, 0, 0), second: 1.0 }
+        fft.forward(&mut buf.work);
+        buf.code_scale = quantise(&buf.work, &mut buf.code);
+        Self { prn, d: -N_DOP, b: 0, best: (-1.0, 0, 0), second: 1.0 }
     }
 
     pub fn step(&mut self, buf: &mut GalBuffers, fft: &Fft8k) -> Option<GalAcq> {
         let d = self.d;
         let (k, half) = if d % 2 == 0 { (d / 2, 0) } else { ((d - 1) / 2, NB) };
         let k = k.rem_euclid(GN as i32) as usize;
-        buf.acc.iter_mut().for_each(|a| *a = 0.0);
-        for b in 0..NB {
+        if self.b == 0 { buf.acc.iter_mut().for_each(|a| *a = 0.0); }
+        {
+            let b = self.b;
             let spec = &buf.spec[half + b];
             let sc = buf.scale[half + b];
+            let cs = buf.code_scale;
             let (w0, w1) = buf.work.split_at_mut(GN - k);
             let (c0, c1) = buf.code.split_at(GN - k);
             for ((w, s), c) in w0.iter_mut().zip(spec[k..].iter()).zip(c0.iter()) {
-                let y = C32::new(s.re as f32 * sc, s.im as f32 * sc).mul_conj(*c);
+                let y = C32::new(s.re as f32 * sc, s.im as f32 * sc).mul_conj(C32::new(c.re as f32 * cs, c.im as f32 * cs));
                 *w = C32::new(y.re, -y.im);
             }
             for ((w, s), c) in w1.iter_mut().zip(spec[..k].iter()).zip(c1.iter()) {
-                let y = C32::new(s.re as f32 * sc, s.im as f32 * sc).mul_conj(*c);
+                let y = C32::new(s.re as f32 * sc, s.im as f32 * sc).mul_conj(C32::new(c.re as f32 * cs, c.im as f32 * cs));
                 *w = C32::new(y.re, -y.im);
             }
             fft.forward(&mut buf.work);
             for (a, v) in buf.acc.iter_mut().zip(buf.work.iter()) { *a += v.norm2(); }
         }
+        self.b += 1;
+        if self.b < NB { return None; }
+        self.b = 0;
         let (mut peak, mut loc) = (-1.0f32, 0usize);
         for (s, &a) in buf.acc.iter().enumerate() {
             if a > peak { peak = a; loc = s; }

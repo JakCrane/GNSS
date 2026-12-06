@@ -46,6 +46,20 @@ pub struct MeasCh {
 #[derive(Clone, Copy, Debug)]
 pub struct MeasEpoch {
     pub ch: [Option<MeasCh>; NCH],
+    /// Running count of latch ticks (100 ms apart on the FPGA clock): fixes are stamped
+    /// with it, so satellite code positions can be predicted at any later tick.
+    pub tick_id: u32,
+}
+
+/// A predicted satellite (aiding): where its signal is at latch tick `tick_id`.
+#[derive(Clone, Copy, Debug)]
+pub struct Pred {
+    pub gal: bool,
+    pub prn: u8,
+    pub doppler: f64,        // Hz, in the PLL's sense (what a tracker starts at)
+    pub pos_chips: f64,      // received code position (prompt) at that tick, chips into the period
+    pub tick_id: u32,
+    pub el_deg: f64,
 }
 
 struct ChanNav {
@@ -98,6 +112,13 @@ pub struct Receiver {
     pub subframes: u32,
     /// Galileo-GPS range offset (m), learned from fixes where it is over-determined.
     gal_offset: Option<f64>,
+    /// Position from the saved state (hot start): good enough to place Galileo ranges
+    /// (and to predict satellites) before this power-up's first fix.
+    stored_pos: Option<V3>,
+    fix_tick: Option<u32>,
+    /// Something worth saving changed since the last save.
+    dirty: bool,
+    saved_pos: Option<V3>,
 }
 
 impl Default for Receiver {
@@ -124,6 +145,10 @@ impl Receiver {
             x0: None,
             subframes: 0,
             gal_offset: None,
+            stored_pos: None,
+            fix_tick: None,
+            dirty: false,
+            saved_pos: None,
         }
     }
 
@@ -153,6 +178,7 @@ impl Receiver {
             self.subframes += 1;
             if let Some(e) = self.coll[prn as usize].add(&sf) {
                 self.week.get_or_insert(full_week(e.wn));
+                if self.eph[prn as usize].is_none_or(|o| o.iodc != e.iodc || o.toe != e.toe) { self.dirty = true; }
                 self.eph[prn as usize] = Some(e);
             }
             if let Some((io, ls)) = decode_iono_utc(&sf) {
@@ -171,6 +197,7 @@ impl Receiver {
         if let Some(w) = c.inav.push(k, soft) {
             if prn <= GAL_MAX_PRN {
                 if let Some(e) = self.gal_words[prn].add(prn as u8, &w.data) {
+                    if self.gal_eph[prn].is_none_or(|o| o.iodc != e.iodc || o.toe != e.toe) { self.dirty = true; }
                     self.gal_eph[prn] = Some(e);
                 }
             }
@@ -281,6 +308,15 @@ impl Receiver {
                 let t_rx = t_gps + libm::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / C;
                 (libm::fabs(t_rx - lf.t_rx) < COARSE_MAX_AGE_S).then_some((lf.pos, t_rx))
             }
+            // no fix yet this power-up: the saved position (hot start) does - placing a
+            // Galileo range only needs the position to ~100 km
+            (None, None, k) if k >= 1 && self.stored_pos.is_some() => {
+                let x = self.stored_pos.unwrap();
+                let o = gps[0].unwrap();
+                let (t_gps, r) = o.eph.state(o.t_raw);
+                let d = [r[0] - x[0], r[1] - x[1], r[2] - x[2]];
+                Some((x, t_gps + libm::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / C))
+            }
             _ => None,
         };
         let mut all = gps;
@@ -323,11 +359,103 @@ impl Receiver {
         // reject nonsense (bad timeline / ephemeris) rather than print it
         if !(-1000.0..20_000.0).contains(&fix.h) || fix.pdop > 50.0 { return None; }
         self.x0 = Some(fix.pos);
+        self.fix_tick = Some(m.tick_id);
+        if self.saved_pos.is_none_or(|p| {
+            let d = [p[0] - fix.pos[0], p[1] - fix.pos[1], p[2] - fix.pos[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 100.0 * 100.0
+        }) { self.dirty = true; }
         if let Some(w) = self.week {
             self.last_utc = Some(gps_to_utc(w, fix.t_rx, self.leap));
         }
         self.last_fix = Some(fix);
         Some(fix)
+    }
+
+    // ------------------------------------------------------------------ hot start
+    /// Anything new worth saving (an ephemeris, a move of > 100 m)?
+    pub fn needs_save(&self) -> bool { self.dirty }
+
+    /// The state to keep across power cycles.
+    pub fn snapshot(&mut self) -> crate::store::Saved {
+        self.dirty = false;
+        let pos = self.last_fix.map(|f| f.pos).or(self.stored_pos);
+        self.saved_pos = pos;
+        let (week, tow) = match (self.week, self.last_fix) {
+            (Some(w), Some(f)) => (w, f.t_rx),
+            _ => (0, 0.0),
+        };
+        crate::store::Saved {
+            week, tow, pos, gal_offset: self.gal_offset, iono: self.iono, leap: self.leap,
+            gps: self.eph, gal: self.gal_eph,
+        }
+    }
+
+    /// Load saved state at power-up. Ephemerides that are too old for the current time
+    /// are skipped by the usual age check once the time is known.
+    pub fn restore(&mut self, s: &crate::store::Saved) {
+        for p in 1..33 { if self.eph[p].is_none() { self.eph[p] = s.gps[p]; } }
+        for p in 1..=GAL_MAX_PRN { if self.gal_eph[p].is_none() { self.gal_eph[p] = s.gal[p]; } }
+        if self.iono.is_none() { self.iono = s.iono; }
+        if (10..=40).contains(&s.leap) { self.leap = s.leap; }
+        if self.gal_offset.is_none() { self.gal_offset = s.gal_offset; }
+        if s.week != 0 { self.week.get_or_insert(s.week); }
+        self.stored_pos = s.pos;
+        self.saved_pos = s.pos;
+    }
+
+    /// Is this satellite on a channel?
+    pub fn is_tracked(&self, gal: bool, prn: u8) -> bool {
+        self.ch.iter().any(|c| c.active && c.gal == gal && c.prn == prn)
+    }
+
+    /// Ephemerides held (GPS, Galileo), e.g. for a "loaded N from flash" report.
+    pub fn eph_held(&self) -> (usize, usize) {
+        (self.eph.iter().flatten().count(), self.gal_eph.iter().flatten().count())
+    }
+
+    // ------------------------------------------------------------------ aiding
+    /// Every satellite with an ephemeris that should be above `min_el_deg` at latch tick
+    /// `tick_id`, with its Doppler and where its code is then - from the latest fix (which
+    /// must be recent: the time between ticks comes from the receiver's own clock).
+    /// GPS and Galileo alike: whichever system gave the fix, both get aided.
+    pub fn predictions(&self, tick_id: u32, min_el_deg: f64, mut out: impl FnMut(Pred)) {
+        let (Some(f), Some(ft)) = (self.last_fix.as_ref(), self.fix_tick) else { return };
+        let dt_ticks = tick_id.wrapping_sub(ft) as f64;
+        if dt_ticks > 600.0 { return; }                              // fix older than a minute
+        let d = if f.drift_mps.is_finite() { f.drift_mps } else { 0.0 };
+        let t_rx = f.t_rx + 0.1 * dt_ticks * (1.0 - d / C);
+        let x = f.pos;
+        let vr = f.vel.unwrap_or([0.0; 3]);
+        let lambda = crate::consts::LAMBDA_L1;
+        for gal in [false, true] {
+            let list: &[Option<Ephemeris>] = if gal { &self.gal_eph[..] } else { &self.eph[..] };
+            for (prn, e) in list.iter().enumerate() {
+                let Some(e) = e else { continue };
+                if e.health != 0 || libm::fabs(e.age(t_rx)) > 4.0 * 3600.0 { continue; }
+                let mut t_tx = t_rx - 0.075;
+                let mut r = [0.0; 3];
+                for _ in 0..3 {
+                    r = e.position(t_tx).0;
+                    let dd = [r[0] - x[0], r[1] - x[1], r[2] - x[2]];
+                    t_tx = t_rx - libm::sqrt(dd[0] * dd[0] + dd[1] * dd[1] + dd[2] * dd[2]) / C;
+                }
+                let (el, _) = el_az(x, r);
+                let el_deg = el.to_degrees();
+                if el_deg < min_el_deg { continue; }
+                let (_, ek) = e.position(t_tx);
+                let t_raw = t_tx + e.clock(t_tx, ek) - e.tgd;
+                let (period, chips) = if gal { (4e-3, 4092.0) } else { (1e-3, 1023.0) };
+                let ph = t_raw / period;
+                let pos_chips = (ph - libm::floor(ph)) * chips;
+                let dd = [r[0] - x[0], r[1] - x[1], r[2] - x[2]];
+                let rng = libm::sqrt(dd[0] * dd[0] + dd[1] * dd[1] + dd[2] * dd[2]);
+                let u = [dd[0] / rng, dd[1] / rng, dd[2] / rng];
+                let vs = e.velocity(t_tx);
+                let rr = u[0] * (vs[0] - vr[0]) + u[1] * (vs[1] - vr[1]) + u[2] * (vs[2] - vr[2]) + d;
+                let doppler = -rr / lambda * self.doppler_sign;
+                out(Pred { gal, prn: prn as u8, doppler, pos_chips, tick_id, el_deg });
+            }
+        }
     }
 
     /// Forget the last fix (e.g. no fix for a while), so NMEA reports no fix.

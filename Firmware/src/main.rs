@@ -12,7 +12,13 @@
 //!   $PGNSS,ACQ,<seconds>,<found>,<prn:ratio>...   after each GPS acquisition
 //!   $PGNSS,GACQ,<seconds>,<found>                  after each Galileo acquisition
 //!   $PGNSS,GSRCH,<prn>,<ratio>,<TRK|FAIL>          a Galileo channel's window search
-//!   $PGNSS,GAL,<prn>:<C/N0>:<pages ok>/<failed>:<Viterbi order>:<eph>,...   every 10 s
+//!   $PGNSS,GFL,<prn>,<try>,<Hz>                    Galileo false lock (125 Hz off) seen,
+//!                                                  carrier moved (try 1: +125 Hz, 2: -125 Hz)
+//!   $PGNSS,GAL,<prn>:<C/N0>:<pages ok>/<failed>:<Viterbi order>:<eph>,...,OFF<m>   every 10 s
+//!   $PGNSS,HOT,<GPS eph>,<Galileo eph>,<saved week>,<saved TOW>,<position 0/1>   at connect:
+//!                                                  what the hot-start store held at power-up
+//!   $PGNSS,SAVE,<GPS eph>,<Galileo eph>,<OK|FAIL>  hot-start state saved (every 30 s if changed)
+//!   $PGNSS,ASRCH,<prn>,<ratio>,<TRK|FAIL>          a GPS satellite lined up by aiding
 //!   $PGNSS,LOOP,<worst pass us>,<burst read us>,<NCO write us>,<dropped lines>  every 10 s
 //! Any terminal works (USB CDC: baud rate is ignored). The navigation maths lives in the
 //! `nav` crate (host-tested against recorded runs: nav/tests/).
@@ -46,8 +52,8 @@ use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
 use embassy_stm32::Config;
 
-/// Core clock (main's RCC setup: PLL1 128 MHz).
-pub const CPU_HZ: u32 = 128_000_000;
+/// Core clock (main's RCC setup: PLL1 400 MHz).
+pub const CPU_HZ: u32 = 400_000_000;
 
 /// The tracking task's executor: runs from the (otherwise unused) UART4 interrupt, so it
 /// pre-empts everything in thread mode (the nav task's acquisition and fixes, USB).
@@ -85,28 +91,30 @@ async fn main(spawner: Spawner) {
     let mut chip_config = Config::default();
     {
         use embassy_stm32::rcc::*;
-        // Core 128 MHz from PLL1: HSI 64 MHz / 4 = 16 MHz ref, x16 = 256 MHz VCO, /2 = 128 MHz.
-        // AHB 128 MHz, APBs 64 MHz. Scale2 allows 300/150/75 MHz (Scale3 caps AHB at 100).
-        // USB runs on HSI48, trimmed from the USB start-of-frame by the CRS. SPI stays on
-        // the 64 MHz HSI (spi123sel = PER), so SPI rates don't change with the core clock.
+        // Core 400 MHz from PLL1: HSI 64 MHz / 4 = 16 MHz ref, x50 = 800 MHz VCO, /2 = 400 MHz.
+        // AHB 200 MHz, APBs 100 MHz: the limits at VOS1 (Scale1), valid on every H743
+        // revision. Acquisition and the nav maths are CPU-bound: ~3x faster than at 128 MHz,
+        // for roughly 100-150 mA more. USB runs on HSI48, trimmed from the USB start-of-frame
+        // by the CRS. SPI stays on the 64 MHz HSI (spi123sel = PER), so SPI rates don't
+        // change with the core clock.
         chip_config.rcc.hsi = Some(HSIPrescaler::DIV1);
         chip_config.rcc.hsi48 = Some(Hsi48Config { sync_from_usb: true });
         chip_config.rcc.pll1 = Some(Pll {
             source: PllSource::HSI,
             prediv: PllPreDiv::DIV4,
-            mul: PllMul::MUL16,
+            mul: PllMul::MUL50,
             fracn: None,
             divp: Some(PllDiv::DIV2),
             divq: None,
             divr: None,
         });
         chip_config.rcc.sys = Sysclk::PLL1_P;
-        chip_config.rcc.ahb_pre = AHBPrescaler::DIV1;
+        chip_config.rcc.ahb_pre = AHBPrescaler::DIV2;
         chip_config.rcc.apb1_pre = APBPrescaler::DIV2;
         chip_config.rcc.apb2_pre = APBPrescaler::DIV2;
         chip_config.rcc.apb3_pre = APBPrescaler::DIV2;
         chip_config.rcc.apb4_pre = APBPrescaler::DIV2;
-        chip_config.rcc.voltage_scale = VoltageScale::Scale2;
+        chip_config.rcc.voltage_scale = VoltageScale::Scale1;
         chip_config.rcc.mux.usbsel = mux::Usbsel::HSI48;
         chip_config.rcc.mux.spi123sel = mux::Saisel::PER;
     }
@@ -158,5 +166,5 @@ async fn main(spawner: Spawner) {
     let high = EXECUTOR_HIGH.start(interrupt::UART4);
     high.spawn(tracking::run(tracking::SendFpga(fpga), banner).unwrap());
 
-    navtask::run().await
+    navtask::run(board.mcu_flash).await
 }

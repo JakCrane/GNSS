@@ -7,6 +7,7 @@
 //!                     ACQ_DONE    that acquisition has finished (GPS part)
 //!                     GAL_FOUND   each Galileo satellite (with its code phase)
 //!                     GAL_DONE    the Galileo part has finished
+//!                     PRED        satellites predicted from a fix (aiding)
 //!
 //! The tracking task never waits on any of these (try_send / try_receive only), so a
 //! busy nav task can't stall the 1 ms loops; at worst a message is dropped.
@@ -52,6 +53,9 @@ pub struct GalCandidate {
     pub capture: u32,       // which capture (its reference channel is needed to line it up)
 }
 pub static GAL_FOUND: Channel<Cs, GalCandidate, 16> = Channel::new();
+/// Aiding: satellites predicted from the latest fix + ephemerides (GPS and Galileo), with
+/// where their code is at a given latch tick - lined up directly, no acquisition needed.
+pub static PRED: Channel<Cs, nav::receiver::Pred, 24> = Channel::new();
 pub static GAL_DONE: Signal<Cs, u32> = Signal::new();
 /// Galileo on (default) / off (command "gal off"): off = GPS-only, as before Galileo.
 pub static GAL_ENABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);

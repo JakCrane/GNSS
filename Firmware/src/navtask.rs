@@ -6,6 +6,10 @@
 //!     capture came with a Galileo reference channel - Galileo E1 (nav::galacq); results go
 //!     back as candidates the moment each satellite is found
 //!   - GPS bits -> subframes -> ephemerides; Galileo symbols -> I/NAV pages -> ephemerides
+//!   - hot start: saved state (ephemerides, ionosphere, Galileo offset, position) loaded
+//!     from the MCU's flash at power-up and re-saved every 30 s when something changed
+//!   - aiding: after fixes, every visible satellite not tracked yet (GPS or Galileo, with
+//!     an ephemeris) is predicted - Doppler and code position - for the tracking task
 //!   - every 10th latch tick (1 Hz): a fix (GPS + Galileo), then the NMEA set
 //!     ($GxGGA, $GPGSA [+$GAGSA], $GPGSV [+$GAGSV], $GxRMC, $PGNSS status) and every 10 s
 //!     a $PGNSS,GAL line on Galileo decoding progress
@@ -17,12 +21,84 @@ use nav::acq::{self, AcqBuffers, AcqResult, PrnSearch, CAPTURE_BYTES};
 use nav::fft::{Fft, Fft8k};
 use nav::galacq::{self, GalBuffers, GalSearch};
 use nav::receiver::{GalStatus, Receiver, GAL_MAX_PRN};
+use nav::store::{self, Saved};
+use embassy_stm32::flash::{Blocking, Flash};
+use embassy_stm32::{peripherals::FLASH, Peri};
 
 use crate::shared::*;
 use crate::usb;
 
 /// A fix older than this is not reported as valid.
 const FIX_STALE: Duration = Duration::from_secs(3);
+/// Hot-start data: the last 128 KB sector of the MCU flash's bank 2 (the firmware is all
+/// in bank 1, so erasing it doesn't stall the running code), as 8 slots of 16 KB written
+/// in turn; the valid one with the highest sequence number wins.
+const STORE_SECTOR: u32 = 0x1E_0000;
+const STORE_SECTOR_SIZE: u32 = 128 * 1024;
+const SLOT: u32 = 16 * 1024;
+const SLOTS: u32 = STORE_SECTOR_SIZE / SLOT;
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+const PREDICT_EVERY: u32 = 5;            // fixes between aiding predictions
+
+static mut STORE_BUF: [u8; SLOT as usize] = [0; SLOT as usize];
+
+/// The hot-start store in flash (see STORE_SECTOR).
+struct Store {
+    flash: Flash<'static, Blocking>,
+    next: u32,           // next slot to write; SLOTS = erase first
+    seq: u32,
+}
+
+impl Store {
+    /// Find the newest valid record. Returns the store and what it held.
+    fn open(flash: Flash<'static, Blocking>, buf: &mut [u8; SLOT as usize]) -> (Self, Option<Saved>) {
+        let mut st = Store { flash, next: SLOTS, seq: 0 };
+        let mut best: Option<(u32, u32)> = None;          // (seq, slot)
+        let mut first_free = None;
+        for k in 0..SLOTS {
+            let mut h = [0u8; 16];
+            if st.flash.blocking_read(STORE_SECTOR + k * SLOT, &mut h).is_err() { continue; }
+            let w = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
+            if w(0) == 0xFFFF_FFFF { if first_free.is_none() { first_free = Some(k); } continue; }
+            if w(0) == store::MAGIC && w(8) as usize <= store::MAX_BYTES && best.is_none_or(|b| w(4) > b.0) {
+                best = Some((w(4), k));
+            }
+        }
+        let mut saved = None;
+        if let Some((seq, k)) = best {
+            st.seq = seq;
+            if st.flash.blocking_read(STORE_SECTOR + k * SLOT, &mut buf[..]).is_ok() {
+                let len = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+                let crc = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+                if store::crc32(&buf[32..32 + len]) == crc { saved = Saved::decode(&buf[32..32 + len]); }
+            }
+            // write after the newest record if that slot is still empty, else start over
+            st.next = first_free.filter(|&f| f > k).unwrap_or(SLOTS);
+        } else if let Some(f) = first_free {
+            st.next = f;
+        }
+        (st, saved)
+    }
+
+    fn save(&mut self, s: &Saved, buf: &mut [u8; SLOT as usize]) -> bool {
+        buf.iter_mut().for_each(|b| *b = 0xFF);
+        let Some(len) = s.encode(&mut buf[32..32 + store::MAX_BYTES]) else { return false };
+        let crc = store::crc32(&buf[32..32 + len]);
+        self.seq = self.seq.wrapping_add(1);
+        for (i, v) in [store::MAGIC, self.seq, len as u32, crc].iter().enumerate() {
+            buf[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        if self.next >= SLOTS {
+            // full: erase the sector (~1-2 s; bank 2, so the code in bank 1 keeps running)
+            if self.flash.blocking_erase(STORE_SECTOR, STORE_SECTOR + STORE_SECTOR_SIZE).is_err() { return false; }
+            self.next = 0;
+        }
+        let n = (32 + len).div_ceil(32) * 32;              // whole 32-byte flash words
+        let ok = self.flash.blocking_write(STORE_SECTOR + self.next * SLOT, &buf[..n]).is_ok();
+        self.next += 1;
+        ok
+    }
+}
 
 /// GPS and Galileo acquisition never run at the same time, so they share one buffer.
 #[repr(C)]
@@ -30,7 +106,7 @@ union AcqMem {
     gps: ManuallyDrop<AcqBuffers>,
     gal: ManuallyDrop<GalBuffers>,
 }
-const _: () = assert!(core::mem::size_of::<GalBuffers>() <= core::mem::size_of::<AcqBuffers>());
+// (the union is the size of the larger of the two)
 
 static mut ACQ_MEM: AcqMem = AcqMem { gps: ManuallyDrop::new(AcqBuffers::new()) };
 static mut FFT: Fft = Fft::empty();
@@ -130,7 +206,7 @@ impl AcqJob {
     }
 }
 
-pub async fn run() -> ! {
+pub async fn run(flash: Peri<'static, FLASH>) -> ! {
     // Safety: these statics are only ever touched here, by this one task.
     let mem: &'static mut AcqMem = unsafe { &mut *addr_of_mut!(ACQ_MEM) };
     let fft: &'static mut Fft = unsafe { &mut *addr_of_mut!(FFT) };
@@ -142,6 +218,18 @@ pub async fn run() -> ! {
 
     let mut rx = Receiver::new();
     rx.doppler_sign = 1.0;            // measured on a recorded run (nav/tests/replay.rs)
+
+    // hot start: whatever was saved last time
+    let sbuf: &'static mut [u8; SLOT as usize] = unsafe { &mut *addr_of_mut!(STORE_BUF) };
+    let (mut store, saved) = Store::open(Flash::new_blocking(flash), sbuf);
+    let hot = saved.as_ref().map(|sv| {
+        rx.restore(sv);
+        let (g, e) = rx.eph_held();
+        (g, e, sv.week, sv.tow, sv.pos.is_some())
+    });
+    let mut last_save = Instant::now();
+    let mut fixes_since_pred: u32 = 0;
+    let mut hot_reported = false;
     let mut job: Option<AcqJob> = None;
     let mut epochs: u32 = 0;
     let mut last_out = Instant::now();
@@ -166,7 +254,14 @@ pub async fn run() -> ! {
             epochs += 1;
             if epochs % 10 == 0 {
                 rx.use_galileo = GAL_ENABLE.load(core::sync::atomic::Ordering::Relaxed);
-                if rx.on_meas(&ep).is_some() { last_fix = Some(Instant::now()); }
+                if rx.on_meas(&ep).is_some() {
+                    last_fix = Some(Instant::now());
+                    fixes_since_pred += 1;
+                    if fixes_since_pred >= PREDICT_EVERY {
+                        fixes_since_pred = 0;
+                        send_predictions(&rx, ep.tick_id);
+                    }
+                }
                 emit(&rx, last_fix);
                 last_out = Instant::now();
             }
@@ -175,6 +270,21 @@ pub async fn run() -> ! {
         if last_out.elapsed() >= Duration::from_millis(1000) {
             emit(&rx, last_fix);
             last_out = Instant::now();
+        }
+        if !hot_reported && usb::connected() {
+            // $PGNSS,HOT,<GPS ephemerides>,<Galileo ephemerides>,<saved GPS week>,<TOW>,<position 0/1>
+            hot_reported = true;
+            let (g, e, w, tow, p) = hot.unwrap_or((0, 0, 0, 0.0, false));
+            usb::send(&nav::nmea::sentence(format_args!("PGNSS,HOT,{},{},{},{:.0},{}", g, e, w, tow, p as u8)));
+        }
+        if !usb::connected() { hot_reported = false; }
+        // hot-start save: every 30 s, when something changed (an ephemeris, a move > 100 m)
+        if last_save.elapsed() >= SAVE_EVERY && rx.needs_save() {
+            last_save = Instant::now();
+            let sv = rx.snapshot();
+            let ok = store.save(&sv, sbuf);
+            let (g, e) = rx.eph_held();
+            usb::send(&nav::nmea::sentence(format_args!("PGNSS,SAVE,{},{},{}", g, e, if ok { "OK" } else { "FAIL" })));
         }
         if last_gal_report.elapsed() >= Duration::from_secs(10) {
             last_gal_report = Instant::now();
@@ -231,6 +341,15 @@ pub async fn run() -> ! {
             continue;
         }
         Timer::after_millis(5).await;
+    }
+}
+
+/// Aiding: every visible satellite (above 10 deg) with an ephemeris that isn't tracked.
+fn send_predictions(rx: &Receiver, tick_id: u32) {
+    if !GAL_ENABLE.load(core::sync::atomic::Ordering::Relaxed) {
+        rx.predictions(tick_id, 10.0, |p| if !p.gal && !rx.is_tracked(false, p.prn) { let _ = PRED.try_send(p); });
+    } else {
+        rx.predictions(tick_id, 10.0, |p| if !rx.is_tracked(p.gal, p.prn) { let _ = PRED.try_send(p); });
     }
 }
 

@@ -131,6 +131,7 @@ pub struct Fix {
     pub rms: f64,            // residual rms (NaN when exactly determined)
     pub n_gal: usize,        // Galileo satellites in the fix
     pub gal_offset_m: f64,   // Galileo-minus-GPS range offset (m), 0 without Galileo
+    pub drift_mps: f64,      // receiver clock drift, m/s (NaN if no velocity solution)
 }
 
 /// Least squares via the normal equations for K unknowns. Returns (dx, Q = (H'H)^-1).
@@ -256,7 +257,7 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
         pdop: sqrt(q[0][0] + q[1][1] + q[2][2]),
         hdop: sqrt(qenu[0][0] + qenu[1][1]), vdop: sqrt(qenu[2][2]),
         n_used: n, sats: [SatInfo::default(); MAX_SATS], vel: None, vel_enu: None, rms: f64::NAN,
-        n_gal, gal_offset_m: dg,
+        n_gal, gal_offset_m: dg, drift_mps: f64::NAN,
     };
     let mut ss = 0.0;
     for i in 0..n {
@@ -265,14 +266,17 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
         ss += v[i] * v[i];
     }
     if n > n_unknown { fix.rms = sqrt(ss / (n - n_unknown) as f64); }
-    fix.vel = velocity(obs, &t_gps[..n], &rs_used[..n], x);
+    if let Some((v, d)) = velocity(obs, &t_gps[..n], &rs_used[..n], x) {
+        fix.vel = Some(v);
+        fix.drift_mps = d;
+    }
     fix.vel_enu = fix.vel.map(|vv| [dot(m[0], vv), dot(m[1], vv), dot(m[2], vv)]);
     Some(fix)
 }
 
 /// Receiver velocity + clock drift from carrier Dopplers: range rate = -lambda * f_d,
 /// and range rate = u . (v_sat - v_rx) + drift (u = unit vector receiver -> satellite).
-fn velocity(obs: &[Obs], t_gps: &[f64], rs: &[V3], x: V3) -> Option<V3> {
+fn velocity(obs: &[Obs], t_gps: &[f64], rs: &[V3], x: V3) -> Option<(V3, f64)> {
     let n = t_gps.len();
     let mut h = [[0f64; 4]; MAX_SATS];
     let mut v = [0f64; MAX_SATS];
@@ -289,7 +293,7 @@ fn velocity(obs: &[Obs], t_gps: &[f64], rs: &[V3], x: V3) -> Option<V3> {
     }
     if m < 4 { return None; }
     let (sol, _) = lsq::<4>(&h[..m], &v[..m])?;
-    Some([sol[0], sol[1], sol[2]])
+    Some(([sol[0], sol[1], sol[2]], sol[3]))
 }
 
 /// Speed over ground (m/s) and course (deg true) from an ENU velocity.

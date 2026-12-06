@@ -62,6 +62,7 @@ pub struct Board {
     pub fpga: FpgaPins,
     pub power: PowerPins,
     pub adc3: Peri<'static, ADC3>, // die temperature, VREFINT, rail sense
+    pub mcu_flash: Peri<'static, FLASH>, // the MCU's own flash: hot-start data in bank 2
 }
 
 impl Board {
@@ -88,6 +89,7 @@ impl Board {
             },
             power: PowerPins { en_1v1: p.PF0, en_2v5: p.PF1, sense_1v1: p.PF3, sense_2v5: p.PF4 },
             adc3: p.ADC3,
+            mcu_flash: p.FLASH,
         }
     }
 }
