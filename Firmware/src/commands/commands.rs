@@ -46,6 +46,11 @@ pub enum Cmd {
     /// rf <reg> <hex>: write a MAX2769 register (CONF1..CONF3 only, see max2769::safe).
     /// lna 2 / lna auto: CONF1 with LNA2 forced (the boot setting) / the chip's default.
     RfWrite { reg: u8, data: u32 },
+    /// gal on / gal off: Galileo E1 search, tracking and use in the fix (on at power-up).
+    Gal { on: bool },
+    /// gcand <prn> <doppler> <code phase>: (testing) a Galileo candidate for the latest
+    /// capture's reference channel, as if acquisition had found it.
+    GCand { prn: u8, doppler: f32, code_phase: f32 },
 }
 
 pub static CMDS: Channel<CriticalSectionRawMutex, Cmd, 4> = Channel::new();
@@ -89,6 +94,19 @@ async fn handle(line: &str) {
                 _ => {}
             }
         }
+        Some("gcand") => {
+            let prn = words.next().and_then(|s| s.parse::<u8>().ok());
+            let dop = words.next().and_then(|s| s.parse::<f32>().ok());
+            let ph = words.next().and_then(|s| s.parse::<f32>().ok());
+            if let (Some(prn @ 1..=36), Some(doppler), Some(code_phase)) = (prn, dop, ph) {
+                CMDS.send(Cmd::GCand { prn, doppler, code_phase }).await;
+            }
+        }
+        Some("gal") => match words.next() {
+            Some("on") => CMDS.send(Cmd::Gal { on: true }).await,
+            Some("off") => CMDS.send(Cmd::Gal { on: false }).await,
+            _ => {}
+        },
         Some("auto") => match words.next() {
             Some("on") => CMDS.send(Cmd::Auto { on: true }).await,
             Some("off") => CMDS.send(Cmd::Auto { on: false }).await,

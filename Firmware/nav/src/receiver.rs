@@ -1,29 +1,43 @@
 //! The navigation side of the receiver, fed by the tracking loop:
 //!   start_channel / stop_channel   a channel began (or stopped) tracking a PRN
-//!   on_bit                         a 20 ms data bit from a channel's Front
+//!   on_bit                         a 20 ms GPS data bit from a channel's Front
+//!   on_symbol                      a 4 ms Galileo I/NAV symbol (one per dump)
 //!   on_meas                        a measurement-latch tick: per channel the grid
 //!                                  index of the code period plus chip/phase
-//! It keeps subframe sync per channel, ephemerides per PRN, the ionosphere/UTC page,
-//! and turns ticks into fixes (position.py's pipeline) and NMEA.
+//! It keeps subframe / page sync per channel, ephemerides per satellite, the
+//! ionosphere/UTC page, and turns ticks into fixes (position.py's pipeline) and NMEA.
+//!
+//! Galileo ranges use "coarse time": a Galileo channel's latch gives where in the 4 ms code
+//! period the signal is; the whole number of periods is fixed from a position and a GPS
+//! time good to well under 2 ms - a GPS fix from the same tick, or the last fix plus one
+//! GPS satellite. So Galileo needs no navigation-message timing at all, only its ephemeris,
+//! and it joins the fix with one extra unknown (the Galileo-GPS offset).
 
-use crate::consts::{CHIP_RATE, NCH};
+use crate::consts::{CHIP_RATE, NCH, C};
 use crate::eph::{decode_iono_utc, EphCollector, Ephemeris, Iono};
 use crate::frame::FrameSync;
+use crate::galileo::{Inav, WordSet};
 use crate::nmea::{self, InView, Line};
 use crate::solve::{el_az, solve, speed_course, Fix, Obs, SolveOpts, V3};
 use crate::time::{full_week, gps_to_utc, Utc, DEFAULT_LEAP};
 
-/// The latch reads the early replica; prompt runs 8 clocks = half a chip behind it.
+/// The latch reads the early replica; GPS prompt runs 8 clocks = half a chip behind it.
 pub const PROMPT_LAG_CHIPS: f64 = 0.5;
+/// Galileo channels space early/prompt/late 2 clocks apart: prompt is 1/8 chip behind.
+pub const PROMPT_LAG_CHIPS_GAL: f64 = 0.125;
 /// Ticks are ignored for this long after a channel starts (loops settling), ms.
 pub const SETTLE_MS: u64 = 1000;
+const GAL_PERIOD: f64 = 4e-3;
+/// A last fix used to place Galileo ranges must be this recent.
+const COARSE_MAX_AGE_S: f64 = 30.0;
+pub const GAL_MAX_PRN: usize = 36;
 
 /// One channel's part of a latch tick.
 #[derive(Clone, Copy, Debug)]
 pub struct MeasCh {
     pub gen: u32,            // channel generation it was taken in (see start_channel)
-    pub k: u64,              // grid index of the code period the tick fell in
-    pub chip: u16,           // 0..1022 of the early replica
+    pub k: u64,              // grid index of the code period the tick fell in (GPS)
+    pub chip: u16,           // early replica: 0..1022 (GPS) / 0..4091 (Galileo)
     pub phase: u16,          // fraction of that chip x 65536
     pub doppler: f64,        // carrier Doppler from the PLL, Hz (NaN if not known)
     pub cn0: f32,
@@ -37,22 +51,38 @@ pub struct MeasEpoch {
 struct ChanNav {
     prn: u8,
     gen: u32,
+    gal: bool,
     active: bool,
-    frame: FrameSync,
+    frame: FrameSync,         // GPS
+    inav: Inav,               // Galileo
     k_first: Option<u64>,
     cn0: f32,
 }
 
 impl ChanNav {
     fn new() -> Self {
-        Self { prn: 0, gen: 0, active: false, frame: FrameSync::new(), k_first: None, cn0: f32::NAN }
+        Self { prn: 0, gen: 0, gal: false, active: false, frame: FrameSync::new(), inav: Inav::new(),
+               k_first: None, cn0: f32::NAN }
     }
+}
+
+/// Galileo decoding progress, for the $PGNSS,GAL report.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GalStatus {
+    pub prn: u8,
+    pub cn0: f32,
+    pub pages_ok: u32,
+    pub pages_bad: u32,
+    pub conv: Option<usize>,
+    pub eph: bool,
 }
 
 pub struct Receiver {
     ch: [ChanNav; NCH],
     coll: [EphCollector; 33],
     eph: [Option<Ephemeris>; 33],
+    gal_words: [WordSet; GAL_MAX_PRN + 1],
+    gal_eph: [Option<Ephemeris>; GAL_MAX_PRN + 1],
     iono: Option<Iono>,
     leap: i32,
     week: Option<u32>,
@@ -61,6 +91,7 @@ pub struct Receiver {
     /// +1 if the IF Doppler the PLL reports has the true Doppler's sign, -1 if the RF
     /// front end inverts the spectrum (see tests/replay.rs, which measured it).
     pub doppler_sign: f64,
+    pub use_galileo: bool,
     last_fix: Option<Fix>,
     last_utc: Option<Utc>,
     x0: Option<V3>,
@@ -77,12 +108,15 @@ impl Receiver {
             ch: core::array::from_fn(|_| ChanNav::new()),
             coll: core::array::from_fn(|_| EphCollector::default()),
             eph: [None; 33],
+            gal_words: core::array::from_fn(|_| WordSet::default()),
+            gal_eph: [None; GAL_MAX_PRN + 1],
             iono: None,
             leap: DEFAULT_LEAP,
             week: None,
             use_iono: true,
             use_tropo: true,
             doppler_sign: 1.0,
+            use_galileo: true,
             last_fix: None,
             last_utc: None,
             x0: None,
@@ -90,8 +124,9 @@ impl Receiver {
         }
     }
 
-    pub fn start_channel(&mut self, ch: usize, prn: u8, gen: u32) {
-        self.ch[ch] = ChanNav { prn, gen, active: true, ..ChanNav::new() };
+    /// A channel started tracking (`gal`: a Galileo E1 satellite, else GPS L1 C/A).
+    pub fn start_channel(&mut self, ch: usize, prn: u8, gen: u32, gal: bool) {
+        self.ch[ch] = ChanNav { prn, gen, gal, active: true, ..ChanNav::new() };
     }
 
     pub fn stop_channel(&mut self, ch: usize) {
@@ -99,15 +134,16 @@ impl Receiver {
     }
 
     pub fn ephemeris(&self, prn: u8) -> Option<&Ephemeris> { self.eph.get(prn as usize)?.as_ref() }
+    pub fn gal_ephemeris(&self, prn: u8) -> Option<&Ephemeris> { self.gal_eph.get(prn as usize)?.as_ref() }
     pub fn iono(&self) -> Option<&Iono> { self.iono.as_ref() }
     pub fn leap_seconds(&self) -> i32 { self.leap }
     pub fn last_fix(&self) -> Option<&Fix> { self.last_fix.as_ref() }
     pub fn last_utc(&self) -> Option<&Utc> { self.last_utc.as_ref() }
 
-    /// A 20 ms data bit from channel `ch` (generation `gen`) starting at grid index k.
+    /// A 20 ms GPS data bit from channel `ch` (generation `gen`) starting at grid index k.
     pub fn on_bit(&mut self, ch: usize, gen: u32, k: u64, soft: i32) {
         let c = &mut self.ch[ch];
-        if !c.active || c.gen != gen { return; }
+        if !c.active || c.gen != gen || c.gal { return; }
         c.k_first.get_or_insert(k);
         let prn = c.prn;
         for sf in c.frame.push(k, soft).into_iter().flatten() {
@@ -123,10 +159,36 @@ impl Receiver {
         }
     }
 
-    /// Channels currently tracking (active), with ephemeris, with a time anchor.
+    /// A Galileo I/NAV symbol (the data prompt of one 4 ms dump) from channel `ch`.
+    pub fn on_symbol(&mut self, ch: usize, gen: u32, k: u64, soft: i32) {
+        let c = &mut self.ch[ch];
+        if !c.active || c.gen != gen || !c.gal { return; }
+        c.k_first.get_or_insert(k);
+        let prn = c.prn as usize;
+        if let Some(w) = c.inav.push(k, soft) {
+            if prn <= GAL_MAX_PRN {
+                if let Some(e) = self.gal_words[prn].add(prn as u8, &w.data) {
+                    self.gal_eph[prn] = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Galileo channels' decoding progress.
+    pub fn gal_status(&self, out: &mut heapless::Vec<GalStatus, NCH>) {
+        for c in self.ch.iter().filter(|c| c.active && c.gal) {
+            let _ = out.push(GalStatus {
+                prn: c.prn, cn0: c.cn0, pages_ok: c.inav.pages_ok, pages_bad: c.inav.pages_bad,
+                conv: c.inav.conv(),
+                eph: self.gal_eph.get(c.prn as usize).is_some_and(|e| e.is_some()),
+            });
+        }
+    }
+
+    /// Channels currently tracking (active), with ephemeris, with a time anchor (GPS).
     pub fn counts(&self) -> (usize, usize, usize) {
         let mut n = (0, 0, 0);
-        for c in self.ch.iter().filter(|c| c.active) {
+        for c in self.ch.iter().filter(|c| c.active && !c.gal) {
             n.0 += 1;
             if self.eph[c.prn as usize].is_some() { n.1 += 1; }
             if c.frame.anchor().is_some() { n.2 += 1; }
@@ -134,12 +196,22 @@ impl Receiver {
         n
     }
 
+    /// Galileo channels tracking, and with ephemeris.
+    pub fn gal_counts(&self) -> (usize, usize) {
+        let mut n = (0, 0);
+        for c in self.ch.iter().filter(|c| c.active && c.gal) {
+            n.0 += 1;
+            if self.gal_eph.get(c.prn as usize).is_some_and(|e| e.is_some()) { n.1 += 1; }
+        }
+        n
+    }
+
     pub fn set_cn0(&mut self, ch: usize, cn0: f32) { self.ch[ch].cn0 = cn0; }
 
-    /// Transmit time on the satellite clock for one channel's latch reading.
+    /// Transmit time on the satellite clock for one GPS channel's latch reading.
     pub fn t_raw(&self, ch: usize, m: &MeasCh) -> Option<f64> {
         let c = &self.ch[ch];
-        if !c.active || c.gen != m.gen { return None; }
+        if !c.active || c.gen != m.gen || c.gal { return None; }
         if m.k < c.k_first? + SETTLE_MS { return None; }
         let (k_sf, tow) = c.frame.anchor()?;
         let t_sf = tow as f64 * 6.0 - 6.0;
@@ -147,9 +219,26 @@ impl Receiver {
         Some(t_sf + (m.k as f64 - k_sf as f64) * 1e-3 + pos_chips / CHIP_RATE)
     }
 
-    /// A latch tick: solve if >= 4 usable channels. Updates the last fix / UTC.
+    /// Galileo transmit time (satellite clock) for a latch reading, given a receiver
+    /// position and GPS time good to well under 2 ms (coarse time).
+    pub fn t_raw_gal(eph: &Ephemeris, m: &MeasCh, x: V3, t_rx: f64) -> f64 {
+        let tau = (m.chip as f64 + m.phase as f64 / 65536.0 - PROMPT_LAG_CHIPS_GAL) / CHIP_RATE;
+        // predicted transmit time: two passes of range / c
+        let mut t_tx = t_rx - 0.08;
+        for _ in 0..2 {
+            let (r, _) = eph.position(t_tx);
+            let d = [r[0] - x[0], r[1] - x[1], r[2] - x[2]];
+            t_tx = t_rx - libm::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / C;
+        }
+        let (_, ek) = eph.position(t_tx);
+        let t_raw_pred = t_tx + eph.clock(t_tx, ek) - eph.tgd;
+        let n = libm::round((t_raw_pred - tau) / GAL_PERIOD);
+        n * GAL_PERIOD + tau
+    }
+
+    /// A latch tick: solve if enough usable channels. Updates the last fix / UTC.
     pub fn on_meas(&mut self, m: &MeasEpoch) -> Option<Fix> {
-        let mut obs: [Option<Obs>; NCH] = [None; NCH];
+        let mut gps: [Option<Obs>; NCH] = [None; NCH];
         let mut n = 0;
         let mut tmin = f64::MAX;
         let mut tmax = f64::MIN;
@@ -162,14 +251,54 @@ impl Receiver {
             if eph.health != 0 || libm::fabs(eph.age(t)) > 4.0 * 3600.0 { continue; }
             tmin = tmin.min(t);
             tmax = tmax.max(t);
-            obs[n] = Some(Obs { prn, eph, t_raw: t, doppler: mc.doppler * self.doppler_sign });
+            gps[n] = Some(Obs { prn, eph, t_raw: t, doppler: mc.doppler * self.doppler_sign, gal: false });
             n += 1;
         }
         // all ranges are 64-90 ms: a spread beyond 25 ms means a timeline is off
-        if n < 4 || tmax - tmin > 0.025 { return None; }
-        let list: [Obs; NCH] = core::array::from_fn(|i| obs[i].unwrap_or(obs[0].unwrap()));
+        if n > 0 && tmax - tmin > 0.025 { n = 0; }
         let opts = SolveOpts { tropo: self.use_tropo, iono: if self.use_iono { self.iono.as_ref() } else { None }, x0: self.x0 };
-        let fix = solve(&list[..n], &opts)?;
+
+        // 1. GPS on its own, when it can: the position + time Galileo ranges hang off
+        let gps_fix = if n >= 4 {
+            let list: [Obs; NCH] = core::array::from_fn(|i| gps[i].unwrap_or(gps[0].unwrap()));
+            solve(&list[..n], &opts)
+        } else { None };
+
+        // 2. Galileo ranges by coarse time: from that fix, or the last fix + one GPS range
+        let coarse = match (&gps_fix, &self.last_fix, n) {
+            (Some(f), _, _) => Some((f.pos, f.t_rx)),
+            (None, Some(lf), k) if k >= 1 => {
+                let o = gps[0].unwrap();
+                let (t_gps, r) = o.eph.state(o.t_raw);
+                let d = [r[0] - lf.pos[0], r[1] - lf.pos[1], r[2] - lf.pos[2]];
+                let t_rx = t_gps + libm::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / C;
+                (libm::fabs(t_rx - lf.t_rx) < COARSE_MAX_AGE_S).then_some((lf.pos, t_rx))
+            }
+            _ => None,
+        };
+        let mut all = gps;
+        let mut na = n;
+        if let (true, Some((x, t_rx))) = (self.use_galileo, coarse) {
+            for (i, mc) in m.ch.iter().enumerate() {
+                let Some(mc) = mc else { continue };
+                let c = &self.ch[i];
+                if !c.active || !c.gal || c.gen != mc.gen || na >= NCH { continue; }
+                let Some(Some(eph)) = self.gal_eph.get(c.prn as usize) else { continue };
+                if eph.health != 0 || libm::fabs(eph.age(t_rx)) > 4.0 * 3600.0 { continue; }
+                let t = Self::t_raw_gal(eph, mc, x, t_rx);
+                all[na] = Some(Obs { prn: c.prn, eph, t_raw: t, doppler: mc.doppler * self.doppler_sign, gal: true });
+                na += 1;
+            }
+        }
+
+        // 3. everything together (GPS-only when no Galileo range was added)
+        let fix = if na > n {
+            let list: [Obs; NCH] = core::array::from_fn(|i| all[i].unwrap_or(all[0].unwrap()));
+            let o = SolveOpts { x0: coarse.map(|c| c.0).or(opts.x0), ..opts };
+            solve(&list[..na], &o).or(gps_fix)
+        } else {
+            gps_fix
+        }?;
         // reject nonsense (bad timeline / ephemeris) rather than print it
         if !(-1000.0..20_000.0).contains(&fix.h) || fix.pdop > 50.0 { return None; }
         self.x0 = Some(fix.pos);
@@ -183,27 +312,37 @@ impl Receiver {
     /// Forget the last fix (e.g. no fix for a while), so NMEA reports no fix.
     pub fn clear_fix(&mut self) { self.last_fix = None; }
 
-    /// The once-a-second NMEA set: GGA, GSA, GSV..., RMC, then $PGNSS status.
+    /// The once-a-second NMEA set: GGA, GSA (per system), GSV (per system), RMC, then
+    /// $PGNSS status. Talker GN for the combined sentences once Galileo is in the fix.
     pub fn nmea(&self, state: &str, fix_valid: bool, mut out: impl FnMut(&Line)) {
         let fix = if fix_valid { self.last_fix.as_ref() } else { None };
         let utc = self.last_utc.as_ref();
         let (tracked, with_eph, _) = self.counts();
-        out(&nmea::gga(utc, fix, tracked));
-        out(&nmea::gsa(fix));
-        let mut iv: heapless::Vec<InView, NCH> = heapless::Vec::new();
-        for c in self.ch.iter().filter(|c| c.active) {
-            let el_az = match (self.last_fix.as_ref(), self.eph[c.prn as usize].as_ref()) {
-                (Some(f), Some(e)) => {
-                    let (el, az) = el_az(f.pos, e.position(f.t_rx).0);
-                    Some((el.to_degrees(), az.to_degrees()))
-                }
-                _ => None,
-            };
-            let _ = iv.push(InView { prn: c.prn, el_az, cn0: Some(c.cn0) });
+        let (gal_tracked, gal_eph) = self.gal_counts();
+        let gn = fix.is_some_and(|f| f.n_gal > 0);
+        out(&nmea::gga(utc, fix, tracked + gal_tracked, gn));
+        out(&nmea::gsa(fix, false));
+        if gn { out(&nmea::gsa(fix, true)); }
+        for gal in [false, true] {
+            let mut iv: heapless::Vec<InView, NCH> = heapless::Vec::new();
+            for c in self.ch.iter().filter(|c| c.active && c.gal == gal) {
+                let e = if gal { self.gal_eph.get(c.prn as usize).and_then(|e| e.as_ref()) }
+                        else { self.eph[c.prn as usize].as_ref() };
+                let el_az = match (self.last_fix.as_ref(), e) {
+                    (Some(f), Some(e)) => {
+                        let (el, az) = el_az(f.pos, e.position(f.t_rx).0);
+                        Some((el.to_degrees(), az.to_degrees()))
+                    }
+                    _ => None,
+                };
+                let _ = iv.push(InView { prn: c.prn, el_az, cn0: Some(c.cn0) });
+            }
+            if !gal || !iv.is_empty() { nmea::gsv(&iv, gal, &mut out); }
         }
-        nmea::gsv(&iv, &mut out);
         let sc = fix.and_then(|f| f.vel_enu).map(speed_course);
-        out(&nmea::rmc(utc, fix, sc));
-        out(&nmea::status(state, tracked, with_eph, fix.map_or(0, |f| f.n_used)));
+        out(&nmea::rmc(utc, fix, sc, gn));
+        let used = fix.map_or(0, |f| f.n_used);
+        let gal_used = fix.map_or(0, |f| f.n_gal);
+        out(&nmea::status(state, tracked, with_eph, used - gal_used, gal_tracked, gal_eph, gal_used));
     }
 }

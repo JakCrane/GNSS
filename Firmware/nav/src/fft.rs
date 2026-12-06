@@ -3,7 +3,6 @@
 use libm::{cos, sin};
 
 pub const N: usize = 2048;
-const LOG2N: u32 = 11;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct C32 {
@@ -26,12 +25,18 @@ impl C32 {
     pub fn norm2(self) -> f32 { self.re * self.re + self.im * self.im }
 }
 
-/// Twiddle table: tw[k] = exp(-2 pi i k / N), k < N/2.
-pub struct Fft {
-    tw: [C32; N / 2],
+/// Radix-2 FFT of size `N` (= 2^`LOG`), twiddle table of `H` = N/2 entries
+/// (tw[k] = exp(-2 pi i k / N)).
+pub struct FftG<const N: usize, const H: usize, const LOG: u32> {
+    tw: [C32; H],
 }
 
-impl Fft {
+/// 2048 points: GPS acquisition (one 1 ms block).
+pub type Fft = FftG<2048, 1024, 11>;
+/// 8192 points: Galileo acquisition (one 4 ms block).
+pub type Fft8k = FftG<8192, 4096, 13>;
+
+impl<const N: usize, const H: usize, const LOG: u32> FftG<N, H, LOG> {
     pub fn new() -> Self {
         let mut f = Self::empty();
         f.init();
@@ -39,9 +44,10 @@ impl Fft {
     }
 
     /// All-zero table, for a `static`; call `init` before use.
-    pub const fn empty() -> Self { Self { tw: [C32 { re: 0.0, im: 0.0 }; N / 2] } }
+    pub const fn empty() -> Self { Self { tw: [C32 { re: 0.0, im: 0.0 }; H] } }
 
     pub fn init(&mut self) {
+        assert!(H * 2 == N && (1usize << LOG) == N);
         for (k, t) in self.tw.iter_mut().enumerate() {
             let a = -2.0 * core::f64::consts::PI * k as f64 / N as f64;
             *t = C32::new(cos(a) as f32, sin(a) as f32);
@@ -51,7 +57,7 @@ impl Fft {
     /// Forward DFT: X[m] = sum_n x[n] exp(-2 pi i m n / N).
     pub fn forward(&self, x: &mut [C32; N]) {
         for i in 0..N {
-            let j = ((i as u32).reverse_bits() >> (32 - LOG2N)) as usize;
+            let j = ((i as u32).reverse_bits() >> (32 - LOG)) as usize;
             if j > i { x.swap(i, j); }
         }
         // first stage: twiddle 1
@@ -95,7 +101,7 @@ impl Fft {
     }
 }
 
-impl Default for Fft {
+impl<const N: usize, const H: usize, const LOG: u32> Default for FftG<N, H, LOG> {
     fn default() -> Self { Self::new() }
 }
 

@@ -7,8 +7,10 @@ use libm::{atan2, cos, fabs, sin, sqrt};
 use crate::frame::Subframe;
 
 pub const MU: f64 = 3.986005e14;              // m^3/s^2 (GPS value)
-pub const OMEGA_E: f64 = 7.2921151467e-5;     // rad/s
+pub const MU_GAL: f64 = 3.986004418e14;       // m^3/s^2 (Galileo value)
+pub const OMEGA_E: f64 = 7.2921151467e-5;     // rad/s (both systems)
 const F_REL: f64 = -4.442807633e-10;          // s/m^0.5
+const F_REL_GAL: f64 = -4.442807309e-10;
 const PI: f64 = 3.1415926535898;              // the spec's pi (semicircles -> rad)
 const HALF_WEEK: f64 = 302_400.0;
 
@@ -32,9 +34,14 @@ fn s(w: &[u32; 10], p: &[(u16, u16)]) -> f64 {
 }
 fn p2(e: i32) -> f64 { libm::exp2(e as f64) }
 
+/// GPS LNAV or Galileo I/NAV ephemeris: the same Keplerian model, slightly different
+/// constants. For Galileo: iodc = IODnav, ura = SISA index, tgd = BGD(E1,E5b) (the E1
+/// single-frequency correction for I/NAV clocks), toe/toc in GST seconds of week (= GPS
+/// seconds of week to within the GGTO, a few ns).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ephemeris {
-    pub wn: u16,             // week number mod 1024
+    pub gal: bool,
+    pub wn: u16,             // week number mod 1024 (GPS)
     pub ura: u8,
     pub health: u8,
     pub iodc: u16,
@@ -89,6 +96,7 @@ impl EphCollector {
         let sc = PI;
         let (w1, w2, w3) = (&s1.words, &s2.words, &s3.words);
         let eph = Ephemeris {
+            gal: false,
             wn: u(w1, &[(61, 10)]) as u16,
             ura: u(w1, &[(73, 4)]) as u8,
             health: u(w1, &[(77, 6)]) as u8,
@@ -146,21 +154,30 @@ impl Ephemeris {
     /// Same checks as ephemeris.py's sanity(): a GPS orbit, not decoding garbage.
     pub fn plausible(&self) -> bool {
         let r = self.sqrt_a * self.sqrt_a;
-        (26.0e6..27.2e6).contains(&r) && (0.0..0.03).contains(&self.e)
-            && (50f64.to_radians()..60f64.to_radians()).contains(&self.i0)
-            && fabs(self.af0) < 1e-3 && self.toe % 16.0 == 0.0
+        if self.gal {
+            // Galileo: a ~ 29600 km, i ~ 56 deg (E14/E18, in eccentric orbits, excluded)
+            (29.0e6..30.2e6).contains(&r) && (0.0..0.03).contains(&self.e)
+                && (50f64.to_radians()..60f64.to_radians()).contains(&self.i0)
+                && fabs(self.af0) < 1e-2 && self.toe % 60.0 == 0.0
+        } else {
+            (26.0e6..27.2e6).contains(&r) && (0.0..0.03).contains(&self.e)
+                && (50f64.to_radians()..60f64.to_radians()).contains(&self.i0)
+                && fabs(self.af0) < 1e-3 && self.toe % 16.0 == 0.0
+        }
     }
 
     /// Clock offset (s) at GPS time t, with the relativistic term (no TGD).
     pub fn clock(&self, t: f64, ek: f64) -> f64 {
         let dt = wrap_week(t - self.toc);
-        self.af0 + self.af1 * dt + self.af2 * dt * dt + F_REL * self.e * self.sqrt_a * sin(ek)
+        let f = if self.gal { F_REL_GAL } else { F_REL };
+        self.af0 + self.af1 * dt + self.af2 * dt * dt + f * self.e * self.sqrt_a * sin(ek)
     }
 
     /// ECEF position (m) at GPS time t, and the eccentric anomaly. Table 20-IV.
     pub fn position(&self, t: f64) -> ([f64; 3], f64) {
         let a = self.sqrt_a * self.sqrt_a;
-        let n = sqrt(MU / (a * a * a)) + self.dn;
+        let mu = if self.gal { MU_GAL } else { MU };
+        let n = sqrt(mu / (a * a * a)) + self.dn;
         let tk = wrap_week(t - self.toe);
         let mk = self.m0 + n * tk;
         let mut ek = mk;

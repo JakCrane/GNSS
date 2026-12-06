@@ -1,14 +1,18 @@
 //! GPS L1 C/A receiver firmware (STM32H743 + ECP5 correlators + MAX2769).
 //!
-//! At power-up it runs on its own ("auto" mode): captures raw samples, finds satellites
-//! (FFT acquisition), code-searches and tracks up to 8, decodes their navigation data and
-//! prints a position once a second over the USB serial port as NMEA 0183:
-//!   $GPGGA  time, position, fix quality, satellites used, HDOP, altitude (ellipsoidal)
-//!   $GPGSA  PRNs used, PDOP / HDOP / VDOP
-//!   $GPGSV  satellites tracked: PRN, elevation, azimuth, C/N0
-//!   $GPRMC  time, date, position, speed, course
-//!   $PGNSS,STAT,<ACQ|SRCH|TRK|MAN>,<tracked>,<with ephemeris>,<used in fix>
-//!   $PGNSS,ACQ,<seconds>,<found>,<prn:ratio>...   after each acquisition
+//! At power-up it runs on its own ("auto" mode): captures raw samples, finds GPS L1 C/A
+//! and Galileo E1 satellites (FFT acquisition), lines up / code-searches and tracks up to
+//! 8, decodes their navigation data and prints a position once a second over the USB
+//! serial port as NMEA 0183 (talker GP while GPS-only, GN once Galileo is in the fix):
+//!   $GxGGA  time, position, fix quality, satellites used, HDOP, altitude (ellipsoidal)
+//!   $GPGSA / $GAGSA  each system's satellites used, PDOP / HDOP / VDOP
+//!   $GPGSV / $GAGSV  satellites tracked: PRN, elevation, azimuth, C/N0
+//!   $GxRMC  time, date, position, speed, course
+//!   $PGNSS,STAT,<ACQ|SRCH|TRK|MAN>,<GPS tracked>,<with eph>,<used>,<GAL tracked>,<with eph>,<used>
+//!   $PGNSS,ACQ,<seconds>,<found>,<prn:ratio>...   after each GPS acquisition
+//!   $PGNSS,GACQ,<seconds>,<found>                  after each Galileo acquisition
+//!   $PGNSS,GSRCH,<prn>,<ratio>,<TRK|FAIL>          a Galileo channel's window search
+//!   $PGNSS,GAL,<prn>:<C/N0>:<pages ok>/<failed>:<Viterbi order>:<eph>,...   every 10 s
 //!   $PGNSS,LOOP,<worst pass us>,<burst read us>,<NCO write us>,<dropped lines>  every 10 s
 //! Any terminal works (USB CDC: baud rate is ignored). The navigation maths lives in the
 //! `nav` crate (host-tested against recorded runs: nav/tests/).
@@ -17,7 +21,9 @@
 //!   auto on | auto off     receiver on its own / channels driven by hand (track.py sends
 //!                          auto off; ch, srch, trk, cap do too; closing the port: auto on)
 //!   ch <n> <prn> <doppler>, srch <n>, trk <n> [pll], cap, csign, spi <MHz>, spitest [n]
+//!   gal on | gal off       Galileo E1 search / tracking / use in the fix (on at power-up)
 //!   cand <prn> <doppler> [force]   (testing) hand the auto channel manager a satellite
+//!   gcand <prn> <doppler> <code phase>   (testing) the same for Galileo
 //!   lna 2 | lna auto       MAX2769 LNA: always LNA2 (set at boot; the only input wired to
 //!                          the antenna) / the chip default (LNA1 unless an active antenna)
 //!   rf <reg> <hex>         write a MAX2769 register (CONF1..CONF3 only)
@@ -39,6 +45,9 @@ use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
 use embassy_stm32::Config;
+
+/// Core clock (main's RCC setup: PLL1 128 MHz).
+pub const CPU_HZ: u32 = 128_000_000;
 
 /// The tracking task's executor: runs from the (otherwise unused) UART4 interrupt, so it
 /// pre-empts everything in thread mode (the nav task's acquisition and fixes, USB).
@@ -68,6 +77,9 @@ async fn main(spawner: Spawner) {
         let mut cp = cortex_m::Peripherals::take().unwrap();
         cp.SCB.enable_icache();
         cp.SCB.enable_dcache(&mut cp.CPUID);
+        // CPU cycle counter: times the Galileo reference-channel / capture sequence
+        cp.DCB.enable_trace();
+        cp.DWT.enable_cycle_counter();
     }
 
     let mut chip_config = Config::default();

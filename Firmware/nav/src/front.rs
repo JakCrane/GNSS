@@ -46,6 +46,8 @@ pub struct Front {
     cn_q: f64,
     cn_q2: f64,
     pub cn0: f32,                  // dB-Hz, NaN until the first second is in
+    t_dump: f64,                   // s per dump (1 ms GPS, 4 ms Galileo)
+    cn0_window: u32,               // dumps per C/N0 estimate (1 s)
 }
 
 impl Front {
@@ -54,7 +56,15 @@ impl Front {
             k: 0, last_dumps: None, prev: None, hist: [0; MS_PER_BIT as usize], flips: 0,
             edge: None, acc: 0, acc_k: None, acc_n: 0, fl_pairs: 0, fl_flips: 0,
             cn_n: 0, cn_abs_i: 0.0, cn_q: 0.0, cn_q2: 0.0, cn0: f32::NAN,
+            t_dump: 1e-3, cn0_window: CN0_WINDOW,
         }
+    }
+
+    /// For a Galileo channel: 4 ms dumps. (Only the time base and C/N0 are used: its
+    /// symbols are the dumps themselves, and the pilot's secondary code flips I_P's sign
+    /// half the time, so bit sync and the false-lock check mean nothing there.)
+    pub fn new_gal() -> Self {
+        Self { t_dump: 4e-3, cn0_window: 250, ..Self::new() }
     }
 
     /// Grid index of the latest dump.
@@ -135,12 +145,12 @@ impl Front {
         self.cn_q += q;
         self.cn_q2 += q * q;
         self.cn_n += 1;
-        if self.cn_n == CN0_WINDOW {
+        if self.cn_n == self.cn0_window {
             let n = self.cn_n as f64;
             let mi = self.cn_abs_i / n;
             let mq = self.cn_q / n;
             let var_q = (self.cn_q2 / n - mq * mq).max(1e-9);
-            self.cn0 = (10.0 * log10((mi * mi / (2.0 * var_q * 1e-3)).max(1e-9))) as f32;
+            self.cn0 = (10.0 * log10((mi * mi / (2.0 * var_q * self.t_dump)).max(1e-9))) as f32;
             self.cn_n = 0;
             self.cn_abs_i = 0.0;
             self.cn_q = 0.0;

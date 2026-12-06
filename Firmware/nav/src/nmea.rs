@@ -1,5 +1,6 @@
-//! NMEA 0183 sentences (GPS talker "GP"): GGA, RMC, GSA, GSV, plus a proprietary
-//! $PGNSS status line. Each is written with its *checksum and CR LF.
+//! NMEA 0183 sentences: GGA, RMC, GSA, GSV, plus a proprietary $PGNSS status line.
+//! Talkers: GP for GPS-only, GN for GGA/RMC once Galileo is in the fix, GA for the
+//! Galileo GSA/GSV. Each is written with its *checksum and CR LF.
 
 use core::fmt::Write;
 use heapless::String;
@@ -7,7 +8,7 @@ use heapless::String;
 use crate::solve::Fix;
 use crate::time::Utc;
 
-pub type Line = String<96>;
+pub type Line = String<128>;
 
 /// Appends "*hh\r\n": XOR of everything between '$' and '*'.
 fn finish(s: &mut Line) {
@@ -33,9 +34,9 @@ fn latlon(s: &mut Line, lat: f64, lon: f64) {
 }
 
 /// $GPGGA. Altitude is ellipsoidal with geoid separation 0 (no geoid model on board).
-pub fn gga(utc: Option<&Utc>, fix: Option<&Fix>, n_tracked: usize) -> Line {
+pub fn gga(utc: Option<&Utc>, fix: Option<&Fix>, n_tracked: usize, gn: bool) -> Line {
     let mut s = Line::new();
-    let _ = s.push_str("$GPGGA,");
+    let _ = s.push_str(if gn { "$GNGGA," } else { "$GPGGA," });
     time(&mut s, utc);
     let _ = s.push(',');
     match fix {
@@ -50,9 +51,9 @@ pub fn gga(utc: Option<&Utc>, fix: Option<&Fix>, n_tracked: usize) -> Line {
 }
 
 /// $GPRMC. Speed in knots, course in degrees true (blank when nearly stationary).
-pub fn rmc(utc: Option<&Utc>, fix: Option<&Fix>, speed_course: Option<(f64, f64)>) -> Line {
+pub fn rmc(utc: Option<&Utc>, fix: Option<&Fix>, speed_course: Option<(f64, f64)>, gn: bool) -> Line {
     let mut s = Line::new();
-    let _ = s.push_str("$GPRMC,");
+    let _ = s.push_str(if gn { "$GNRMC," } else { "$GPRMC," });
     time(&mut s, utc);
     let _ = write!(s, ",{},", if fix.is_some() { 'A' } else { 'V' });
     match fix {
@@ -75,14 +76,18 @@ pub fn rmc(utc: Option<&Utc>, fix: Option<&Fix>, speed_course: Option<(f64, f64)
     s
 }
 
-/// $GPGSA: PRNs used in the fix and the DOPs.
-pub fn gsa(fix: Option<&Fix>) -> Line {
+/// $GPGSA / $GAGSA: one system's PRNs used in the fix, and the DOPs.
+pub fn gsa(fix: Option<&Fix>, gal: bool) -> Line {
     let mut s = Line::new();
-    let _ = write!(s, "$GPGSA,A,{},", if fix.is_some() { 3 } else { 1 });
-    for i in 0..12 {
-        if let Some(f) = fix {
-            if i < f.n_used { let _ = write!(s, "{:02}", f.sats[i].prn); }
+    let _ = write!(s, "${}GSA,A,{},", if gal { "GA" } else { "GP" }, if fix.is_some() { 3 } else { 1 });
+    let mut listed = 0;
+    if let Some(f) = fix {
+        for sat in f.sats[..f.n_used].iter().filter(|x| x.gal == gal).take(12) {
+            let _ = write!(s, "{:02},", sat.prn);
+            listed += 1;
         }
+    }
+    for _ in listed..12 {
         let _ = s.push(',');
     }
     if let Some(f) = fix {
@@ -102,12 +107,12 @@ pub struct InView {
     pub cn0: Option<f32>,
 }
 
-/// $GPGSV sentences (4 satellites each) for the tracked satellites; calls `out` per line.
-pub fn gsv(sats: &[InView], mut out: impl FnMut(&Line)) {
+/// $GPGSV / $GAGSV sentences (4 satellites each) for one system's tracked satellites.
+pub fn gsv(sats: &[InView], gal: bool, mut out: impl FnMut(&Line)) {
     let total = sats.len().max(1).div_ceil(4);
     for m in 0..total {
         let mut s = Line::new();
-        let _ = write!(s, "$GPGSV,{},{},{:02}", total, m + 1, sats.len());
+        let _ = write!(s, "${}GSV,{},{},{:02}", if gal { "GA" } else { "GP" }, total, m + 1, sats.len());
         for v in sats.iter().skip(4 * m).take(4) {
             let _ = write!(s, ",{:02},", v.prn);
             if let Some((el, az)) = v.el_az {
@@ -134,10 +139,13 @@ pub fn sentence(body: core::fmt::Arguments) -> Line {
     s
 }
 
-/// $PGNSS,STAT,<state>,<tracked>,<with ephemeris>,<used in fix>: receiver status.
-pub fn status(state: &str, tracked: usize, with_eph: usize, used: usize) -> Line {
+/// $PGNSS,STAT,<state>,<GPS tracked>,<GPS with ephemeris>,<GPS used>,<Galileo tracked>,
+/// <Galileo with ephemeris>,<Galileo used>: receiver status.
+pub fn status(state: &str, tracked: usize, with_eph: usize, used: usize,
+              gal_tracked: usize, gal_eph: usize, gal_used: usize) -> Line {
     let mut s = Line::new();
-    let _ = write!(s, "$PGNSS,STAT,{},{},{},{}", state, tracked, with_eph, used);
+    let _ = write!(s, "$PGNSS,STAT,{},{},{},{},{},{},{}", state, tracked, with_eph, used,
+                   gal_tracked, gal_eph, gal_used);
     finish(&mut s);
     s
 }
@@ -151,12 +159,12 @@ mod tests {
         let mut f = Fix::default();
         f.lat = 51.498182; f.lon = -0.177348; f.h = 81.0; f.hdop = 5.0; f.n_used = 4;
         let u = Utc { year: 2026, month: 12, day: 6, hour: 15, min: 32, sec: 18.47 };
-        let g = gga(Some(&u), Some(&f), 4);
+        let g = gga(Some(&u), Some(&f), 4, false);
         assert!(g.starts_with("$GPGGA,153218.47,5129.89092,N,00010.64088,W,1,04,5.0,81.0,M,0.0,M,,*"), "{g}");
         let body = &g[1..g.find('*').unwrap()];
         let cs = body.bytes().fold(0u8, |a, b| a ^ b);
         assert_eq!(&g[g.find('*').unwrap() + 1..g.find('*').unwrap() + 3], format!("{:02X}", cs));
-        let r = rmc(Some(&u), Some(&f), Some((0.05, 10.0)));
+        let r = rmc(Some(&u), Some(&f), Some((0.05, 10.0)), false);
         assert!(r.starts_with("$GPRMC,153218.47,A,5129.89092,N,00010.64088,W,0.10,,061226,,,A*"), "{r}");
     }
 }

@@ -3,8 +3,10 @@
 //!   tracking -> nav:  NAV_MSG   channel started / stopped, 20 ms data bits
 //!                     MEAS      one measurement-latch tick (10 Hz)
 //!                     CAPTURE   a raw sample capture to run acquisition on
-//!   nav -> tracking:  ACQ_FOUND   each satellite as acquisition finds it
-//!                     ACQ_DONE    that acquisition has finished
+//!   nav -> tracking:  ACQ_FOUND   each GPS satellite as acquisition finds it
+//!                     ACQ_DONE    that acquisition has finished (GPS part)
+//!                     GAL_FOUND   each Galileo satellite (with its code phase)
+//!                     GAL_DONE    the Galileo part has finished
 //!
 //! The tracking task never waits on any of these (try_send / try_receive only), so a
 //! busy nav task can't stall the 1 ms loops; at worst a message is dropped.
@@ -20,9 +22,11 @@ use nav::receiver::MeasEpoch;
 pub enum NavMsg {
     /// Channel `ch` is now tracking `prn` with its carrier loop locked; bits from this
     /// generation on belong to it.
-    Start { ch: u8, prn: u8, gen: u32 },
+    Start { ch: u8, prn: u8, gen: u32, gal: bool },
     Stop { ch: u8 },
     Bit { ch: u8, gen: u32, k: u64, soft: i32 },
+    /// Galileo: one I/NAV symbol (the data prompt of one 4 ms dump)
+    Sym { ch: u8, gen: u32, k: u64, soft: i32 },
 }
 
 pub static NAV_MSG: Channel<Cs, NavMsg, 128> = Channel::new();
@@ -37,6 +41,20 @@ pub struct Candidate {
 pub type Candidates = heapless::Vec<Candidate, 32>;
 pub static ACQ_FOUND: Channel<Cs, Candidate, 32> = Channel::new();
 pub static ACQ_DONE: Signal<Cs, ()> = Signal::new();
+
+/// A Galileo satellite found in a capture.
+#[derive(Clone, Copy, Debug)]
+pub struct GalCandidate {
+    pub prn: u8,
+    pub doppler: f32,       // Hz, refined
+    pub code_phase: f32,    // chips: the code period started this long after the capture start
+    pub ratio: f32,
+    pub capture: u32,       // which capture (its reference channel is needed to line it up)
+}
+pub static GAL_FOUND: Channel<Cs, GalCandidate, 16> = Channel::new();
+pub static GAL_DONE: Signal<Cs, u32> = Signal::new();
+/// Galileo on (default) / off (command "gal off"): off = GPS-only, as before Galileo.
+pub static GAL_ENABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Receiver state for the $PGNSS line.
 pub const ST_ACQ: u8 = 0;      // looking for satellites (capture / acquisition)
@@ -57,6 +75,8 @@ pub fn state_name() -> &'static str {
 pub struct CaptureBuf {
     state: AtomicU8,
     exclude: AtomicU32,                  // bit p-1 set: PRN p is already tracked, skip it
+    gal_exclude: [AtomicU32; 2],         // same for Galileo (bit p of the 64-bit mask, in halves)
+    gal_id: AtomicU32,                   // 0: no Galileo search; else the capture's id
     buf: UnsafeCell<[u8; CAPTURE_BYTES]>,
 }
 unsafe impl Sync for CaptureBuf {}
@@ -68,7 +88,9 @@ const BUSY: u8 = 3;
 
 impl CaptureBuf {
     const fn new() -> Self {
-        Self { state: AtomicU8::new(FREE), exclude: AtomicU32::new(0), buf: UnsafeCell::new([0; CAPTURE_BYTES]) }
+        Self { state: AtomicU8::new(FREE), exclude: AtomicU32::new(0),
+               gal_exclude: [AtomicU32::new(0), AtomicU32::new(0)], gal_id: AtomicU32::new(0),
+               buf: UnsafeCell::new([0; CAPTURE_BYTES]) }
     }
 
     /// Tracking: claim the buffer to fill it. None while nav still has the last one.
@@ -78,9 +100,13 @@ impl CaptureBuf {
         Some(unsafe { &mut *self.buf.get() })
     }
 
-    /// Tracking: the buffer is full; hand it to nav.
-    pub fn finish_fill(&self, exclude: u32) {
+    /// Tracking: the buffer is full; hand it to nav. `gal_id` != 0: also search Galileo
+    /// (it names the capture; its reference channel lines the satellites up later).
+    pub fn finish_fill(&self, exclude: u32, gal_exclude: u64, gal_id: u32) {
         self.exclude.store(exclude, Release);
+        self.gal_exclude[0].store(gal_exclude as u32, Release);
+        self.gal_exclude[1].store((gal_exclude >> 32) as u32, Release);
+        self.gal_id.store(gal_id, Release);
         self.state.store(READY, Release);
     }
 
@@ -89,10 +115,12 @@ impl CaptureBuf {
         let _ = self.state.compare_exchange(FILLING, FREE, AcqRel, Acquire);
     }
 
-    /// Nav: take a filled buffer, with the PRNs to skip.
-    pub fn take(&self) -> Option<(&[u8; CAPTURE_BYTES], u32)> {
+    /// Nav: take a filled buffer: (samples, GPS PRNs to skip, Galileo PRNs to skip, Galileo id).
+    pub fn take(&self) -> Option<(&[u8; CAPTURE_BYTES], u32, u64, u32)> {
         self.state.compare_exchange(READY, BUSY, AcqRel, Acquire).ok()?;
-        Some((unsafe { &*self.buf.get() }, self.exclude.load(Acquire)))
+        Some((unsafe { &*self.buf.get() }, self.exclude.load(Acquire),
+              self.gal_exclude[0].load(Acquire) as u64 | (self.gal_exclude[1].load(Acquire) as u64) << 32,
+              self.gal_id.load(Acquire)))
     }
 
     /// Nav: done with it.

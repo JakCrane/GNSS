@@ -1,8 +1,11 @@
 //! Position / velocity fix (Sims/position.py's solve, plus Klobuchar and velocity).
 //!
 //! Pseudorange for a channel: rho = c * (t_rx_nominal - t_tx), with t_tx the transmit
-//! time read off the satellite clock from the measurement latch. Unknowns x, y, z and the
-//! receiver clock bias (m). Corrections: satellite clock (af0/af1/af2, relativity, TGD),
+//! time read off the satellite clock from the measurement latch. Unknowns x, y, z, the
+//! receiver clock bias (m) against GPS time, and - when Galileo satellites are in the
+//! fix - the offset of Galileo's ranges against GPS's (Galileo system time vs GPS time,
+//! tens of ns, plus any receiver-side difference). Without Galileo that last unknown is
+//! held at 0, so GPS-only fixes are exactly what they were. Corrections: satellite clock (af0/af1/af2, relativity, TGD),
 //! Earth rotation during the ~70 ms flight (Sagnac), troposphere (2.47 m zenith /
 //! (sin el + 0.0121)), ionosphere (Klobuchar broadcast model) once near the ground.
 
@@ -98,6 +101,7 @@ pub struct Obs<'a> {
     pub eph: &'a Ephemeris,
     pub t_raw: f64,          // transmit time on the satellite clock (latch)
     pub doppler: f64,        // carrier Doppler, Hz, signal sense (NaN = unknown)
+    pub gal: bool,           // Galileo (else GPS)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -106,6 +110,7 @@ pub struct SatInfo {
     pub el: f64,             // rad
     pub az: f64,             // rad
     pub resid: f64,          // m
+    pub gal: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -123,44 +128,49 @@ pub struct Fix {
     pub sats: [SatInfo; MAX_SATS],
     pub vel: Option<V3>,     // ECEF m/s
     pub vel_enu: Option<V3>,
-    pub rms: f64,            // residual rms (NaN with exactly 4)
+    pub rms: f64,            // residual rms (NaN when exactly determined)
+    pub n_gal: usize,        // Galileo satellites in the fix
+    pub gal_offset_m: f64,   // Galileo-minus-GPS range offset (m), 0 without Galileo
 }
 
-/// Solve 4x4 (or n x 4 least squares via normal equations). Returns (dx, Q = (H'H)^-1).
-fn lsq(h: &[[f64; 4]], v: &[f64]) -> Option<([f64; 4], [[f64; 4]; 4])> {
-    let mut a = [[0f64; 4]; 4];
-    let mut b = [0f64; 4];
+/// Least squares via the normal equations for K unknowns. Returns (dx, Q = (H'H)^-1).
+fn lsq<const K: usize>(h: &[[f64; K]], v: &[f64]) -> Option<([f64; K], [[f64; K]; K])> {
+    let mut a = [[0f64; K]; K];
+    let mut b = [0f64; K];
     for (row, &vi) in h.iter().zip(v) {
-        for i in 0..4 {
+        for i in 0..K {
             b[i] += row[i] * vi;
-            for j in 0..4 { a[i][j] += row[i] * row[j]; }
+            for j in 0..K { a[i][j] += row[i] * row[j]; }
         }
     }
-    let q = invert4(a)?;
-    let mut x = [0f64; 4];
-    for i in 0..4 { for j in 0..4 { x[i] += q[i][j] * b[j]; } }
+    let q = invert(a)?;
+    let mut x = [0f64; K];
+    for i in 0..K { for j in 0..K { x[i] += q[i][j] * b[j]; } }
     Some((x, q))
 }
 
-fn invert4(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
-    let mut a = [[0f64; 8]; 4];
-    for i in 0..4 { for j in 0..4 { a[i][j] = m[i][j]; } a[i][4 + i] = 1.0; }
-    for c in 0..4 {
-        let p = (c..4).max_by(|&x, &y| fabs(a[x][c]).partial_cmp(&fabs(a[y][c])).unwrap())?;
+/// Gauss-Jordan inverse with partial pivoting.
+fn invert<const K: usize>(m: [[f64; K]; K]) -> Option<[[f64; K]; K]> {
+    let mut a = m;
+    let mut inv = [[0f64; K]; K];
+    for i in 0..K { inv[i][i] = 1.0; }
+    for c in 0..K {
+        let p = (c..K).max_by(|&x, &y| fabs(a[x][c]).partial_cmp(&fabs(a[y][c])).unwrap())?;
         if fabs(a[p][c]) < 1e-12 { return None; }
         a.swap(c, p);
+        inv.swap(c, p);
         let d = a[c][c];
-        for j in 0..8 { a[c][j] /= d; }
-        for r in 0..4 {
+        for j in 0..K { a[c][j] /= d; inv[c][j] /= d; }
+        for r in 0..K {
             if r != c {
                 let f = a[r][c];
-                for j in 0..8 { a[r][j] -= f * a[c][j]; }
+                if f != 0.0 {
+                    for j in 0..K { a[r][j] -= f * a[c][j]; inv[r][j] -= f * inv[c][j]; }
+                }
             }
         }
     }
-    let mut out = [[0f64; 4]; 4];
-    for i in 0..4 { for j in 0..4 { out[i][j] = a[i][4 + j]; } }
-    Some(out)
+    Some(inv)
 }
 
 pub struct SolveOpts<'a> {
@@ -169,10 +179,12 @@ pub struct SolveOpts<'a> {
     pub x0: Option<V3>,
 }
 
-/// Least-squares fix from one latch tick. Needs >= 4 observations.
+/// Least-squares fix from one latch tick. Needs >= 4 observations (>= 5 with Galileo).
 pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
     let n = obs.len().min(MAX_SATS);
-    if n < 4 { return None; }
+    let n_gal = obs[..n].iter().filter(|o| o.gal).count();
+    let n_unknown = if n_gal > 0 { 5 } else { 4 };
+    if n < n_unknown { return None; }
     let mut t_gps = [0f64; MAX_SATS];
     let mut r_sat = [[0f64; 3]; MAX_SATS];
     for i in 0..n {
@@ -184,10 +196,11 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
     let t_rx_nom = t_gps[..n].iter().cloned().fold(f64::MIN, f64::max) + 0.072;
     let mut x: V3 = opts.x0.unwrap_or([0.0; 3]);
     let mut b = 0.0;
-    let mut h = [[0f64; 4]; MAX_SATS];
-    let mut v = [0f64; MAX_SATS];
+    let mut dg = 0.0;                                   // Galileo-minus-GPS offset, m
+    let mut h = [[0f64; 5]; MAX_SATS + 1];
+    let mut v = [0f64; MAX_SATS + 1];
     let mut rs_used = [[0f64; 3]; MAX_SATS];
-    let mut q = [[0f64; 4]; 4];
+    let mut q = [[0f64; 5]; 5];
     let mut converged = false;
     for it in 0..20 {
         let near_ground = norm(x) > 6.0e6;
@@ -203,14 +216,18 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
                 if opts.tropo { corr += tropo_delay(el); }
                 if let Some(io) = opts.iono { corr += iono_delay(io, lat, lon, el, az, t_rx_nom); }
             }
-            v[i] = C * (t_rx_nom - t_gps[i]) - (rng + b + corr);
-            h[i] = [-d[0] / rng, -d[1] / rng, -d[2] / rng, 1.0];
+            let g = if obs[i].gal { 1.0 } else { 0.0 };
+            v[i] = C * (t_rx_nom - t_gps[i]) - (rng + b + g * dg + corr);
+            h[i] = [-d[0] / rng, -d[1] / rng, -d[2] / rng, 1.0, g];
             rs_used[i] = rs;
         }
-        let (dx, qq) = lsq(&h[..n], &v[..n])?;
+        // no Galileo: pin the offset to 0 with one extra equation (keeps one code path)
+        let rows = if n_gal == 0 { h[n] = [0.0, 0.0, 0.0, 0.0, 1.0]; v[n] = -dg; n + 1 } else { n };
+        let (dx, qq) = lsq::<5>(&h[..rows], &v[..rows])?;
         q = qq;
         x = [x[0] + dx[0], x[1] + dx[1], x[2] + dx[2]];
         b += dx[3];
+        dg += dx[4];
         let step = sqrt(dx.iter().map(|d| d * d).sum::<f64>());
         if step < 1e-4 && near_ground && it > 0 { converged = true; break; }
     }
@@ -229,14 +246,15 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
         pdop: sqrt(q[0][0] + q[1][1] + q[2][2]),
         hdop: sqrt(qenu[0][0] + qenu[1][1]), vdop: sqrt(qenu[2][2]),
         n_used: n, sats: [SatInfo::default(); MAX_SATS], vel: None, vel_enu: None, rms: f64::NAN,
+        n_gal, gal_offset_m: dg,
     };
     let mut ss = 0.0;
     for i in 0..n {
         let (el, az) = el_az(x, rs_used[i]);
-        fix.sats[i] = SatInfo { prn: obs[i].prn, el, az, resid: v[i] };
+        fix.sats[i] = SatInfo { prn: obs[i].prn, el, az, resid: v[i], gal: obs[i].gal };
         ss += v[i] * v[i];
     }
-    if n > 4 { fix.rms = sqrt(ss / (n - 4) as f64); }
+    if n > n_unknown { fix.rms = sqrt(ss / (n - n_unknown) as f64); }
     fix.vel = velocity(obs, &t_gps[..n], &rs_used[..n], x);
     fix.vel_enu = fix.vel.map(|vv| [dot(m[0], vv), dot(m[1], vv), dot(m[2], vv)]);
     Some(fix)
@@ -260,7 +278,7 @@ fn velocity(obs: &[Obs], t_gps: &[f64], rs: &[V3], x: V3) -> Option<V3> {
         m += 1;
     }
     if m < 4 { return None; }
-    let (sol, _) = lsq(&h[..m], &v[..m])?;
+    let (sol, _) = lsq::<4>(&h[..m], &v[..m])?;
     Some([sol[0], sol[1], sol[2]])
 }
 

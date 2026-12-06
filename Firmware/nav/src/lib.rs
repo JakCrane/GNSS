@@ -13,6 +13,8 @@ pub mod acq;
 pub mod ca;
 pub mod eph;
 pub mod fft;
+pub mod galacq;
+pub mod galileo;
 pub mod frame;
 pub mod front;
 pub mod nmea;

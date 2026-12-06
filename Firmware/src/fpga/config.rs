@@ -17,7 +17,8 @@ const REG_DUMPFLAGS: u8 = 0x04;   // bit i = channel i dumped since last read; r
 const REG_NCH:       u8 = 0x05;   // number of channels in this bitstream
 const REG_ALLRES:    u8 = 0x06;   // streaming read: every channel's 25 result bytes, ch0 first (clears dump flags)
 const REG_NCO_ALL:   u8 = 0x07;
-const REG_RFCFG:     u8 = 0x08;   // write 4 bytes LE: one MAX2769 word {data[27:0], addr[3:0]}   // streaming write: [mask] then code(4) carr(4) per channel
+const REG_RFCFG:     u8 = 0x08;   // write 4 bytes LE: one MAX2769 word {data[27:0], addr[3:0]}
+const REG_CODEMEM:   u8 = 0x0C;   // write (streaming): selected channel's Galileo code memory   // streaming write: [mask] then code(4) carr(4) per channel
 const REG_CH_SEL:    u8 = 0x0F;   // which channel 0x10..0x32 refer to
 const REG_CH_CTRL:   u8 = 0x10;   // then PRN (0x11), code fword (0x12..15), carrier fword (0x16..19)
 const REG_CODE:      u8 = 0x12;   // code fword, then carrier fword
@@ -201,6 +202,50 @@ impl Fpga {
         self.write_regs(REG_RFCFG, &word.to_le_bytes()).await
     }
 
+    /// Part of the selected channel's Galileo code memory: `bytes` = (E1-C, E1-B) byte pairs
+    /// starting at word `word` (see nav::galileo::code_image). Hold the channel in reset.
+    pub async fn load_code(&mut self, word: u16, bytes: &[u8]) -> Result<(), spi::Error> {
+        let mut b = [0u8; MAX_FRAME - 1];
+        let n = bytes.len().min(MAX_FRAME - 3) & !1;
+        b[0] = word as u8;
+        b[1] = (word >> 8) as u8;
+        b[2..2 + n].copy_from_slice(&bytes[..n]);
+        self.write_regs(REG_CODEMEM, &b[..2 + n]).await
+    }
+
+    /// Bytes of code memory `load_code` takes per frame.
+    pub const CODE_CHUNK: usize = (MAX_FRAME - 3) & !1;
+
+    /// Release channel `ch` from reset and start a capture straight after, timing the gap
+    /// with the CPU cycle counter (interrupts off for the ~15 us). Returns the gap in
+    /// seconds: the capture started that long after the channel's code started at chip 0.
+    /// (Both events also lag their CS edge by a few FPGA clocks; those constant parts
+    /// cancel to within a fraction of a chip.) The channel must already be configured and
+    /// held in reset with `set_channel(.., hold_reset = true, ..)`.
+    pub fn release_then_capture(&mut self, ch: u8, prn: u8, gal: bool) -> Result<f64, spi::Error> {
+        cortex_m::interrupt::free(|_| {
+            // frame 1: select + CTRL (reset off) + PRN, same code/carrier words as before
+            let mut b1 = [0u8; 4];
+            b1[0] = REG_CH_SEL | SPI_WRITE_BIT;
+            b1[1] = ch;
+            b1[2] = (gal as u8) << 1;
+            b1[3] = prn;
+            self.cs.set_low();
+            let r1 = fifo_transfer(&mut b1);
+            self.cs.set_high();
+            let t1 = cortex_m::peripheral::DWT::cycle_count();
+            // frame 2: capture start
+            let mut b2 = [REG_CAP_CTRL | SPI_WRITE_BIT, CAP_START];
+            self.cs.set_low();
+            let r2 = fifo_transfer(&mut b2);
+            self.cs.set_high();
+            let t2 = cortex_m::peripheral::DWT::cycle_count();
+            r1?;
+            r2?;
+            Ok(t2.wrapping_sub(t1) as f64 / crate::CPU_HZ as f64)
+        })
+    }
+
     /// Start a capture without waiting for it (see `capture_busy`).
     pub async fn capture_start(&mut self) -> Result<(), spi::Error> {
         self.write_regs(REG_CAP_CTRL, &[CAP_START]).await
@@ -217,14 +262,15 @@ impl Fpga {
         self.read_regs(REG_CAP_DATA, out).await
     }
 
-    /// Configure the tracking channel for a PRN at a given Doppler (Hz).
+    /// Configure the selected channel for a PRN at a given Doppler (Hz). `gal`: Galileo E1
+    /// mode (codes from the channel's code memory, BOC, 4 ms dumps); else GPS L1 C/A.
     /// All registers land together when CS goes high.
-    pub async fn set_channel(&mut self, prn: u8, doppler_hz: f64, hold_reset: bool) -> Result<(), spi::Error> {
+    pub async fn set_channel(&mut self, prn: u8, doppler_hz: f64, hold_reset: bool, gal: bool) -> Result<(), spi::Error> {
         let carr = fword(F_IF + doppler_hz).to_le_bytes();
         let code = fword(CHIP_RATE * (1.0 + doppler_hz / F_L1)).to_le_bytes();
 
         let mut b = [0u8; 10];
-        b[0] = hold_reset as u8;            // 0x10 CTRL bit 0
+        b[0] = hold_reset as u8 | (gal as u8) << 1;   // 0x10 CTRL bit 0 reset, bit 1 Galileo
         b[1] = prn;                         // 0x11 PRN
         b[2..6].copy_from_slice(&code);     // 0x12..0x15
         b[6..10].copy_from_slice(&carr);    // 0x16..0x19
@@ -455,6 +501,7 @@ fn i24(b: &[u8]) -> i32 {
 
 pub struct Correlators {
     pub ie: i32, pub qe: i32,
+    pub ipd: i32, pub qpd: i32,     // Galileo data (E1-B) prompt; 0 for GPS channels
     pub ip: i32, pub qp: i32,
     pub il: i32, pub ql: i32,
     pub dumps: u8,
@@ -469,6 +516,8 @@ impl Correlators {
             ip: i24(&s[6..]),  qp: i24(&s[9..]),
             il: i24(&s[12..]), ql: i24(&s[15..]),
             dumps: s[18],
+            ipd: if s.len() >= 25 { i24(&s[19..]) } else { 0 },
+            qpd: if s.len() >= 25 { i24(&s[22..]) } else { 0 },
         }
     }
 }

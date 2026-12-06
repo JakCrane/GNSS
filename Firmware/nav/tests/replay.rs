@@ -57,7 +57,7 @@ fn replay(name: &str, mode: &str, setup: impl Fn(&mut Receiver)) -> Option<Out> 
         let p = dir.join(format!("{mode}_ch{ch}.bin"));
         if p.exists() {
             recs[ch] = load_recs(&p);
-            rx.start_channel(ch, c["prn"].parse().unwrap(), 1);
+            rx.start_channel(ch, c["prn"].parse().unwrap(), 1, false);
         }
     }
     let rows: Vec<Row> = csv(&dir.join(format!("meas_{mode}.csv"))).iter().map(|r| Row {
