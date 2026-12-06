@@ -48,6 +48,7 @@ pub enum Cmd {
     RfWrite { reg: u8, data: u32 },
     /// gal on / gal off: Galileo E1 search, tracking and use in the fix (on at power-up).
     Gal { on: bool },
+    Bds { on: bool },
     /// gcand <prn> <doppler> <code phase>: (testing) a Galileo candidate for the latest
     /// capture's reference channel, as if acquisition had found it.
     GCand { prn: u8, doppler: f32, code_phase: f32 },
@@ -102,6 +103,11 @@ async fn handle(line: &str) {
                 CMDS.send(Cmd::GCand { prn, doppler, code_phase }).await;
             }
         }
+        Some("bds") => match words.next() {
+            Some("on") => CMDS.send(Cmd::Bds { on: true }).await,
+            Some("off") => CMDS.send(Cmd::Bds { on: false }).await,
+            _ => {}
+        },
         Some("gal") => match words.next() {
             Some("on") => CMDS.send(Cmd::Gal { on: true }).await,
             Some("off") => CMDS.send(Cmd::Gal { on: false }).await,

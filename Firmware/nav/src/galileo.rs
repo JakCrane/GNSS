@@ -270,7 +270,7 @@ impl WordSet {
             af0: sfield(&w4, 69, 31) * p2(-34),
             af1: sfield(&w4, 100, 21) * p2(-46),
             af2: sfield(&w4, 121, 6) * p2(-59),
-            tow_sf1: 0.0,
+            tow_sf1: 0.0, bds: false, a_dot: 0.0, dn_dot: 0.0,
         };
         e.plausible().then_some(e)
     }
@@ -294,6 +294,7 @@ pub struct Inav {
 pub struct Word {
     pub data: [u8; 16],
     pub k: u64,                // dump index of the even part's first (sync) symbol
+    pub pol: i8,               // +1: symbols arrived as sent; -1: inverted (carrier 180 deg out)
 }
 
 impl Default for Inav {
@@ -378,7 +379,7 @@ impl Inav {
                 let b = if i < 112 { page[2 + i] } else { page[116 + i - 112] };
                 data[i >> 3] |= b << (7 - (i & 7));
             }
-            return Some(Word { data, k: ek });
+            return Some(Word { data, k: ek, pol: pol as i8 });
         }
         if tried_odd { self.pages_bad += 1; }
         None

@@ -67,6 +67,11 @@ impl Front {
         Self { t_dump: 4e-3, cn0_window: 250, ..Self::new() }
     }
 
+    /// BeiDou B1C: 10 ms dumps, C/N0 over 1 s.
+    pub fn new_bds() -> Self {
+        Self { t_dump: 10e-3, cn0_window: 100, ..Self::new() }
+    }
+
     /// Grid index of the latest dump.
     pub fn k(&self) -> u64 { self.k }
     pub fn bit_synced(&self) -> bool { self.edge.is_some() }

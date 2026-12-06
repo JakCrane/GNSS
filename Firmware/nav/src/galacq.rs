@@ -59,7 +59,7 @@ impl GalBuffers {
 }
 
 #[inline(always)]
-fn sample(cap: &[u8], n: usize) -> f32 {
+pub(crate) fn sample(cap: &[u8], n: usize) -> f32 {
     let p = (cap[n >> 2] >> (6 - 2 * (n & 3))) & 3;
     let v = if p & 2 != 0 { 3.0 } else { 1.0 };
     if p & 1 != 0 { v } else { -v }
@@ -69,7 +69,7 @@ fn sample(cap: &[u8], n: usize) -> f32 {
 const SB16: f64 = 3.0;
 
 /// exp(-j 2 pi 3 k / 16): mixes IF - 1.023 MHz (= 3/16 fs) to 0.
-fn rot16() -> [(f32, f32); 16] {
+pub(crate) fn rot16() -> [(f32, f32); 16] {
     let mut r = [(0.0, 0.0); 16];
     for (k, v) in r.iter_mut().enumerate() {
         let a = -2.0 * core::f64::consts::PI * SB16 * k as f64 / 16.0;
@@ -116,7 +116,9 @@ pub fn prepare_block(buf: &mut GalBuffers, fft: &Fft8k, cap: &[u8], mean: f32, b
 }
 
 /// 16-bit copy of a spectrum with one scale factor (returned).
-fn quantise(row: &[C32; GN], out: &mut [CI16; GN]) -> f32 {
+fn quantise(row: &[C32; GN], out: &mut [CI16; GN]) -> f32 { quantise_n(row, out) }
+
+pub(crate) fn quantise_n<const M: usize>(row: &[C32; M], out: &mut [CI16; M]) -> f32 {
     let mx = row.iter().fold(1e-9f32, |a, c| a.max(c.re.abs()).max(c.im.abs()));
     let sc = 32000.0 / mx;
     for (o, c) in out.iter_mut().zip(row.iter()) {

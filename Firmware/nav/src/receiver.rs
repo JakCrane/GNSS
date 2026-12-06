@@ -16,6 +16,7 @@
 use crate::consts::{CHIP_RATE, NCH, C};
 use crate::eph::{decode_iono_utc, EphCollector, Ephemeris, Iono};
 use crate::frame::FrameSync;
+use crate::bcnav::{BcNav, LdpcWork};
 use crate::galileo::{Inav, WordSet};
 use crate::nmea::{self, InView, Line};
 use crate::solve::{el_az, solve, speed_course, Fix, Obs, SolveOpts, V3};
@@ -28,6 +29,7 @@ pub const PROMPT_LAG_CHIPS_GAL: f64 = 0.125;
 /// Ticks are ignored for this long after a channel starts (loops settling), ms.
 pub const SETTLE_MS: u64 = 1000;
 const GAL_PERIOD: f64 = 4e-3;
+const BDS_PERIOD: f64 = 10e-3;
 /// A last fix used to place Galileo ranges must be this recent.
 const COARSE_MAX_AGE_S: f64 = 30.0;
 pub const GAL_MAX_PRN: usize = 36;
@@ -41,6 +43,24 @@ pub struct MeasCh {
     pub phase: u16,          // fraction of that chip x 65536
     pub doppler: f64,        // carrier Doppler from the PLL, Hz (NaN if not known)
     pub cn0: f32,
+    /// Carrier phase (RTK): the replica's Doppler cycles accumulated since the PLL last
+    /// (re)locked, as the NCO counts them (same sign as `doppler`); NaN = not available.
+    /// Valid up to a whole number of half cycles (Costas loop) - see `raw_epoch`.
+    pub carr: f64,
+    pub carr_ticks: u32,     // ticks the carrier count has run without a break
+}
+
+/// One satellite's raw observation for RTK (RINEX-style), at a whole GPS second.
+#[derive(Clone, Copy, Debug)]
+pub struct RawObs {
+    pub gal: bool,
+    pub bds: bool,
+    pub prn: u8,
+    pub pr_m: f64,           // pseudorange, m
+    pub carr_cyc: f64,       // carrier phase, cycles (RINEX sign: grows with the range)
+    pub doppler: f64,        // Hz (positive = approaching)
+    pub cn0: f32,
+    pub lock_ticks: u32,     // 0.1 s units the phase has been continuous; drops = cycle slip
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +74,7 @@ pub struct MeasEpoch {
 /// A predicted satellite (aiding): where its signal is at latch tick `tick_id`.
 #[derive(Clone, Copy, Debug)]
 pub struct Pred {
+    pub bds: bool,
     pub gal: bool,
     pub prn: u8,
     pub doppler: f64,        // Hz, in the PLL's sense (what a tracker starts at)
@@ -69,14 +90,22 @@ struct ChanNav {
     active: bool,
     frame: FrameSync,         // GPS
     inav: Inav,               // Galileo
+    bds: bool,
+    bnav: BcNav,              // BeiDou B-CNAV1
     k_first: Option<u64>,
     cn0: f32,
+    /// Data polarity from the last subframe / I/NAV page: true = inverted, i.e. the Costas
+    /// loop sits half a cycle out. Known polarity resolves the carrier's half-cycle ambiguity.
+    pol: Option<bool>,
+    pol_seen: Option<bool>,   // polarity as of the last raw epoch
+    pol_tick: u32,            // tick it last changed (the phase restarts there)
 }
 
 impl ChanNav {
     fn new() -> Self {
         Self { prn: 0, gen: 0, gal: false, active: false, frame: FrameSync::new(), inav: Inav::new(),
-               k_first: None, cn0: f32::NAN }
+               bds: false, bnav: BcNav::new(1),
+               k_first: None, cn0: f32::NAN, pol: None, pol_seen: None, pol_tick: 0 }
     }
 }
 
@@ -97,6 +126,7 @@ pub struct Receiver {
     eph: [Option<Ephemeris>; 33],
     gal_words: [WordSet; GAL_MAX_PRN + 1],
     gal_eph: [Option<Ephemeris>; GAL_MAX_PRN + 1],
+    bds_eph: [Option<Ephemeris>; 64],
     iono: Option<Iono>,
     leap: i32,
     week: Option<u32>,
@@ -106,12 +136,15 @@ pub struct Receiver {
     /// front end inverts the spectrum (see tests/replay.rs, which measured it).
     pub doppler_sign: f64,
     pub use_galileo: bool,
+    pub use_beidou: bool,
     last_fix: Option<Fix>,
     last_utc: Option<Utc>,
     x0: Option<V3>,
     pub subframes: u32,
     /// Galileo-GPS range offset (m), learned from fixes where it is over-determined.
     gal_offset: Option<f64>,
+    /// BeiDou-GPS range offset (m), the same way.
+    bds_offset: Option<f64>,
     /// Position from the saved state (hot start): good enough to place Galileo ranges
     /// (and to predict satellites) before this power-up's first fix.
     stored_pos: Option<V3>,
@@ -119,6 +152,7 @@ pub struct Receiver {
     /// Something worth saving changed since the last save.
     dirty: bool,
     saved_pos: Option<V3>,
+    raw_last: Option<f64>,       // whole second of the last raw epoch
 }
 
 impl Default for Receiver {
@@ -133,6 +167,7 @@ impl Receiver {
             eph: [None; 33],
             gal_words: core::array::from_fn(|_| WordSet::default()),
             gal_eph: [None; GAL_MAX_PRN + 1],
+            bds_eph: [None; 64],
             iono: None,
             leap: DEFAULT_LEAP,
             week: None,
@@ -140,21 +175,75 @@ impl Receiver {
             use_tropo: true,
             doppler_sign: 1.0,
             use_galileo: true,
+            use_beidou: true,
             last_fix: None,
             last_utc: None,
             x0: None,
             subframes: 0,
             gal_offset: None,
+            bds_offset: None,
             stored_pos: None,
             fix_tick: None,
             dirty: false,
             saved_pos: None,
+            raw_last: None,
         }
     }
 
-    /// A channel started tracking (`gal`: a Galileo E1 satellite, else GPS L1 C/A).
-    pub fn start_channel(&mut self, ch: usize, prn: u8, gen: u32, gal: bool) {
-        self.ch[ch] = ChanNav { prn, gen, gal, active: true, ..ChanNav::new() };
+    /// A channel started tracking (`gal`: Galileo E1, `bds`: BeiDou B1C, else GPS L1 C/A).
+    pub fn start_channel(&mut self, ch: usize, prn: u8, gen: u32, gal: bool, bds: bool) {
+        self.ch[ch] = ChanNav { prn, gen, gal, bds, active: true, bnav: BcNav::new(prn), ..ChanNav::new() };
+    }
+
+    /// A BeiDou B1C data symbol (the data prompt, quadrature arm, of one 10 ms dump).
+    /// `w`: the LDPC decoder's workspace (used when a whole frame has arrived).
+    pub fn on_bsym(&mut self, ch: usize, gen: u32, k: u64, soft: i32, w: &mut LdpcWork) {
+        let c = &mut self.ch[ch];
+        if !c.active || c.gen != gen || !c.bds { return; }
+        c.k_first.get_or_insert(k);
+        let prn = c.prn as usize;
+        let Some(f) = c.bnav.push(k, soft, w) else { return };
+        c.pol = Some(f.inv);
+        let Some((e, _wn, _how)) = crate::bcnav::ephemeris(&f.sf2) else { return };
+        if !e.plausible() || prn >= 64 { return; }
+        if self.bds_eph[prn].is_none_or(|o| o.iode != e.iode || o.toe != e.toe) { self.dirty = true; }
+        self.bds_eph[prn] = Some(e);
+    }
+
+    pub fn bds_ephemeris(&self, prn: u8) -> Option<&Ephemeris> { self.bds_eph.get(prn as usize)?.as_ref() }
+
+    /// BeiDou channels tracking, with ephemeris; frames decoded / failed (all channels).
+    pub fn bds_counts(&self) -> (usize, usize) {
+        let mut n = (0, 0);
+        for c in self.ch.iter().filter(|c| c.active && c.bds) {
+            n.0 += 1;
+            if self.bds_eph[c.prn as usize].is_some() { n.1 += 1; }
+        }
+        n
+    }
+
+    /// BeiDou channels' decoding progress: (PRN, C/N0, frames ok, frames failed, ephemeris).
+    pub fn bds_status(&self, mut out: impl FnMut(u8, f32, u32, u32, bool)) {
+        for c in self.ch.iter().filter(|c| c.active && c.bds) {
+            out(c.prn, c.cn0, c.bnav.frames_ok, c.bnav.frames_bad, self.bds_eph[c.prn as usize].is_some());
+        }
+    }
+    pub fn bds_offset(&self) -> Option<f64> { self.bds_offset }
+
+    /// BeiDou transmit time (satellite clock, on the GPS time scale) for a latch reading,
+    /// from a position and GPS time good to well under 5 ms (as Galileo, 10 ms periods).
+    pub fn t_raw_bds(eph: &Ephemeris, m: &MeasCh, x: V3, t_rx: f64) -> f64 {
+        let tau = (m.chip as f64 + m.phase as f64 / 65536.0 - PROMPT_LAG_CHIPS_GAL) / CHIP_RATE;
+        let mut t_tx = t_rx - 0.08;
+        for _ in 0..2 {
+            let (r, _) = eph.position(t_tx);
+            let d = [r[0] - x[0], r[1] - x[1], r[2] - x[2]];
+            t_tx = t_rx - libm::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / C;
+        }
+        let (_, ek) = eph.position(t_tx);
+        let t_raw_pred = t_tx + eph.clock(t_tx, ek) - eph.tgd;
+        let n = libm::round((t_raw_pred - tau) / BDS_PERIOD);
+        n * BDS_PERIOD + tau
     }
 
     pub fn stop_channel(&mut self, ch: usize) {
@@ -176,6 +265,7 @@ impl Receiver {
         let prn = c.prn;
         for sf in c.frame.push(k, soft).into_iter().flatten() {
             self.subframes += 1;
+            self.ch[ch].pol = Some(sf.inverted);
             if let Some(e) = self.coll[prn as usize].add(&sf) {
                 self.week.get_or_insert(full_week(e.wn));
                 if self.eph[prn as usize].is_none_or(|o| o.iodc != e.iodc || o.toe != e.toe) { self.dirty = true; }
@@ -195,6 +285,7 @@ impl Receiver {
         c.k_first.get_or_insert(k);
         let prn = c.prn as usize;
         if let Some(w) = c.inav.push(k, soft) {
+            c.pol = Some(w.pol < 0);
             if prn <= GAL_MAX_PRN {
                 if let Some(e) = self.gal_words[prn].add(prn as u8, &w.data) {
                     if self.gal_eph[prn].is_none_or(|o| o.iodc != e.iodc || o.toe != e.toe) { self.dirty = true; }
@@ -218,7 +309,7 @@ impl Receiver {
     /// Channels currently tracking (active), with ephemeris, with a time anchor (GPS).
     pub fn counts(&self) -> (usize, usize, usize) {
         let mut n = (0, 0, 0);
-        for c in self.ch.iter().filter(|c| c.active && !c.gal) {
+        for c in self.ch.iter().filter(|c| c.active && !c.gal && !c.bds) {
             n.0 += 1;
             if self.eph[c.prn as usize].is_some() { n.1 += 1; }
             if c.frame.anchor().is_some() { n.2 += 1; }
@@ -284,13 +375,13 @@ impl Receiver {
             if eph.health != 0 || libm::fabs(eph.age(t)) > 4.0 * 3600.0 { continue; }
             tmin = tmin.min(t);
             tmax = tmax.max(t);
-            gps[n] = Some(Obs { prn, eph, t_raw: t, doppler: mc.doppler * self.doppler_sign, gal: false });
+            gps[n] = Some(Obs { prn, eph, t_raw: t, doppler: mc.doppler * self.doppler_sign, gal: false, bds: false });
             n += 1;
         }
         // all ranges are 64-90 ms: a spread beyond 25 ms means a timeline is off
         if n > 0 && tmax - tmin > 0.025 { n = 0; }
         let opts = SolveOpts { tropo: self.use_tropo, iono: if self.use_iono { self.iono.as_ref() } else { None },
-                               x0: self.x0, gal_prior: None };
+                               x0: self.x0, gal_prior: None, bds_prior: None };
 
         // 1. GPS on its own, when it can: the position + time Galileo ranges hang off
         let gps_fix = if n >= 4 {
@@ -329,7 +420,19 @@ impl Receiver {
                 let Some(Some(eph)) = self.gal_eph.get(c.prn as usize) else { continue };
                 if eph.health != 0 || libm::fabs(eph.age(t_rx)) > 4.0 * 3600.0 { continue; }
                 let t = Self::t_raw_gal(eph, mc, x, t_rx);
-                all[na] = Some(Obs { prn: c.prn, eph, t_raw: t, doppler: mc.doppler * self.doppler_sign, gal: true });
+                all[na] = Some(Obs { prn: c.prn, eph, t_raw: t, doppler: mc.doppler * self.doppler_sign, gal: true, bds: false });
+                na += 1;
+            }
+        }
+        if let (true, Some((x, t_rx))) = (self.use_beidou, coarse) {
+            for (i, mc) in m.ch.iter().enumerate() {
+                let Some(mc) = mc else { continue };
+                let c = &self.ch[i];
+                if !c.active || !c.bds || c.gen != mc.gen || na >= NCH { continue; }
+                let Some(Some(eph)) = self.bds_eph.get(c.prn as usize) else { continue };
+                if libm::fabs(eph.age(t_rx)) > 4.0 * 3600.0 { continue; }
+                let t = Self::t_raw_bds(eph, mc, x, t_rx);
+                all[na] = Some(Obs { prn: c.prn, eph, t_raw: t, doppler: mc.doppler * self.doppler_sign, gal: false, bds: true });
                 na += 1;
             }
         }
@@ -337,11 +440,18 @@ impl Receiver {
         // 3. everything together (GPS-only when no Galileo range was added)
         let fix = if na > n {
             let list: [Obs; NCH] = core::array::from_fn(|i| all[i].unwrap_or(all[0].unwrap()));
-            let o = SolveOpts { x0: coarse.map(|c| c.0).or(opts.x0), gal_prior: self.gal_offset, ..opts };
+            let o = SolveOpts { x0: coarse.map(|c| c.0).or(opts.x0), gal_prior: self.gal_offset,
+                                bds_prior: self.bds_offset, ..opts };
             let f = solve(&list[..na], &o);
-            // learn the offset where the fix over-determines it (>= 6 ranges, or 2+ Galileo)
+            // learn the offsets where the fix over-determines them (>= 6 ranges, or 2+ of the system)
             if let Some(f) = f.as_ref() {
-                if f.n_used >= 6 || f.n_gal >= 2 {
+                if f.n_bds > 0 && (f.n_used >= 6 || f.n_bds >= 2) {
+                    self.bds_offset = Some(match self.bds_offset {
+                        Some(g) => g + 0.1 * (f.bds_offset_m - g),
+                        None => f.bds_offset_m,
+                    });
+                }
+                if f.n_gal > 0 && (f.n_used >= 6 || f.n_gal >= 2) {
                     self.gal_offset = Some(match self.gal_offset {
                         Some(g) => g + 0.1 * (f.gal_offset_m - g),
                         None => f.gal_offset_m,
@@ -387,6 +497,7 @@ impl Receiver {
         crate::store::Saved {
             week, tow, pos, gal_offset: self.gal_offset, iono: self.iono, leap: self.leap,
             gps: self.eph, gal: self.gal_eph,
+            bds: self.bds_eph.iter().enumerate().filter_map(|(p, e)| e.map(|e| (p as u8, e))).take(12).collect(),
         }
     }
 
@@ -395,6 +506,7 @@ impl Receiver {
     pub fn restore(&mut self, s: &crate::store::Saved) {
         for p in 1..33 { if self.eph[p].is_none() { self.eph[p] = s.gps[p]; } }
         for p in 1..=GAL_MAX_PRN { if self.gal_eph[p].is_none() { self.gal_eph[p] = s.gal[p]; } }
+        for (p, e) in s.bds.iter() { if (*p as usize) < 64 && self.bds_eph[*p as usize].is_none() { self.bds_eph[*p as usize] = Some(*e); } }
         if self.iono.is_none() { self.iono = s.iono; }
         if (10..=40).contains(&s.leap) { self.leap = s.leap; }
         if self.gal_offset.is_none() { self.gal_offset = s.gal_offset; }
@@ -405,13 +517,17 @@ impl Receiver {
 
     /// Is this satellite on a channel?
     pub fn is_tracked(&self, gal: bool, prn: u8) -> bool {
-        self.ch.iter().any(|c| c.active && c.gal == gal && c.prn == prn)
+        self.ch.iter().any(|c| c.active && c.gal == gal && !c.bds && c.prn == prn)
+    }
+    pub fn is_tracked_bds(&self, prn: u8) -> bool {
+        self.ch.iter().any(|c| c.active && c.bds && c.prn == prn)
     }
 
     /// Ephemerides held (GPS, Galileo), e.g. for a "loaded N from flash" report.
     pub fn eph_held(&self) -> (usize, usize) {
         (self.eph.iter().flatten().count(), self.gal_eph.iter().flatten().count())
     }
+    pub fn bds_eph_held(&self) -> usize { self.bds_eph.iter().flatten().count() }
 
     // ------------------------------------------------------------------ aiding
     /// Every satellite with an ephemeris that should be above `min_el_deg` at latch tick
@@ -427,11 +543,13 @@ impl Receiver {
         let x = f.pos;
         let vr = f.vel.unwrap_or([0.0; 3]);
         let lambda = crate::consts::LAMBDA_L1;
-        for gal in [false, true] {
-            let list: &[Option<Ephemeris>] = if gal { &self.gal_eph[..] } else { &self.eph[..] };
+        for sys in 0..3u8 {
+            let (gal, bds) = (sys == 1, sys == 2);
+            let list: &[Option<Ephemeris>] = match sys { 0 => &self.eph[..], 1 => &self.gal_eph[..], _ => &self.bds_eph[..] };
             for (prn, e) in list.iter().enumerate() {
                 let Some(e) = e else { continue };
                 if e.health != 0 || libm::fabs(e.age(t_rx)) > 4.0 * 3600.0 { continue; }
+                if bds && !(crate::bds::MIN_PRN as usize..=crate::bds::MAX_PRN as usize).contains(&prn) { continue; }
                 let mut t_tx = t_rx - 0.075;
                 let mut r = [0.0; 3];
                 for _ in 0..3 {
@@ -444,7 +562,7 @@ impl Receiver {
                 if el_deg < min_el_deg { continue; }
                 let (_, ek) = e.position(t_tx);
                 let t_raw = t_tx + e.clock(t_tx, ek) - e.tgd;
-                let (period, chips) = if gal { (4e-3, 4092.0) } else { (1e-3, 1023.0) };
+                let (period, chips) = if bds { (BDS_PERIOD, 10230.0) } else if gal { (4e-3, 4092.0) } else { (1e-3, 1023.0) };
                 let ph = t_raw / period;
                 let pos_chips = (ph - libm::floor(ph)) * chips;
                 let dd = [r[0] - x[0], r[1] - x[1], r[2] - x[2]];
@@ -453,9 +571,69 @@ impl Receiver {
                 let vs = e.velocity(t_tx);
                 let rr = u[0] * (vs[0] - vr[0]) + u[1] * (vs[1] - vr[1]) + u[2] * (vs[2] - vr[2]) + d;
                 let doppler = -rr / lambda * self.doppler_sign;
-                out(Pred { gal, prn: prn as u8, doppler, pos_chips, tick_id, el_deg });
+                out(Pred { gal, bds, prn: prn as u8, doppler, pos_chips, tick_id, el_deg });
             }
         }
+    }
+
+    // ------------------------------------------------------------------ RTK raw data
+    /// Raw observations for RTK post-processing, once per GPS second: call at every latch
+    /// tick; returns (GPS week, whole second of week) at the one tick nearest a whole second
+    /// (within 0.05 s), with the observations moved to exactly that second by their
+    /// Doppler (good to a millimetre over 50 ms).
+    ///
+    /// Receiver time comes from the last fix (propagated tick by tick with the clock drift),
+    /// so pseudoranges have the receiver clock already removed (RINEX "RCV CLOCK OFFS
+    /// APPL"); the carrier keeps the oscillator's own drift, common to every satellite and
+    /// gone in RTK's double differences.
+    ///
+    /// Carrier phase = -(accumulated Doppler cycles) + 1/2 if the data arrive inverted.
+    /// Reported only once the polarity is known; a polarity change or a break in the
+    /// count restarts `lock_ticks` (a cycle slip for RTKLIB).
+    pub fn raw_epoch(&mut self, m: &MeasEpoch, out: &mut heapless::Vec<RawObs, NCH>) -> Option<(u32, f64)> {
+        out.clear();
+        let (Some(f), Some(ft), Some(week)) = (self.last_fix.as_ref(), self.fix_tick, self.week) else { return None };
+        let dt_ticks = m.tick_id.wrapping_sub(ft) as f64;
+        if dt_ticks > 600.0 { return None; }
+        let d = if f.drift_mps.is_finite() { f.drift_mps } else { 0.0 };
+        let t_rx = f.t_rx + 0.1 * dt_ticks * (1.0 - d / C);
+        let sec = libm::round(t_rx);
+        let shift = sec - t_rx;                     // s, to move the observations by
+        if libm::fabs(shift) > 0.05 || self.raw_last == Some(sec) { return None; }
+        self.raw_last = Some(sec);
+        let x = f.pos;
+        let lambda = crate::consts::LAMBDA_L1;
+        for (i, mc) in m.ch.iter().enumerate() {
+            let Some(mc) = mc else { continue };
+            {
+                let c = &mut self.ch[i];
+                if !c.active || c.gen != mc.gen { continue; }
+                if c.pol != c.pol_seen { c.pol_seen = c.pol; c.pol_tick = m.tick_id; }
+            }
+            let c = &self.ch[i];
+            let (Some(inv), true, true) = (c.pol, mc.carr.is_finite(), mc.doppler.is_finite()) else { continue };
+            let t_tx = if c.bds {
+                let Some(Some(e)) = self.bds_eph.get(c.prn as usize) else { continue };
+                Self::t_raw_bds(e, mc, x, t_rx) - crate::eph::BDT_GPST     // BDT, as RINEX wants
+            } else if c.gal {
+                let Some(Some(e)) = self.gal_eph.get(c.prn as usize) else { continue };
+                Self::t_raw_gal(e, mc, x, t_rx)
+            } else {
+                let Some(t) = self.t_raw(i, mc) else { continue };
+                t
+            };
+            let fd = mc.doppler * self.doppler_sign;          // true Doppler, Hz
+            let pr = C * (t_rx - t_tx) - lambda * fd * shift;  // range rate = -lambda * fd
+            let carr = -(mc.carr * self.doppler_sign) + if inv { 0.5 } else { 0.0 } - fd * shift;
+            let lock_ticks = mc.carr_ticks.min(m.tick_id.wrapping_sub(c.pol_tick));
+            // (BeiDou: the pseudorange is against BDT; RINEX time tags are GPS time, so add
+            //  the 14 s back: the range itself must stay ~20000 km)
+            let pr = if c.bds { pr - C * crate::eph::BDT_GPST } else { pr };
+            let _ = out.push(RawObs { gal: c.gal, bds: c.bds, prn: c.prn, pr_m: pr, carr_cyc: carr, doppler: fd,
+                                      cn0: mc.cn0, lock_ticks });
+        }
+        if sec >= 604800.0 { return Some((week as u32 + 1, sec - 604800.0)); }
+        Some((week as u32, sec))
     }
 
     /// Forget the last fix (e.g. no fix for a while), so NMEA reports no fix.
@@ -468,15 +646,20 @@ impl Receiver {
         let utc = self.last_utc.as_ref();
         let (tracked, with_eph, _) = self.counts();
         let (gal_tracked, gal_eph) = self.gal_counts();
-        let gn = fix.is_some_and(|f| f.n_gal > 0);
-        out(&nmea::gga(utc, fix, tracked + gal_tracked, gn));
-        out(&nmea::gsa(fix, false));
-        if gn { out(&nmea::gsa(fix, true)); }
-        for gal in [false, true] {
+        let (bds_tracked, _) = self.bds_counts();
+        let gn = fix.is_some_and(|f| f.n_gal > 0 || f.n_bds > 0);
+        out(&nmea::gga(utc, fix, tracked + gal_tracked + bds_tracked, gn));
+        out(&nmea::gsa(fix, 0));
+        if fix.is_some_and(|f| f.n_gal > 0) { out(&nmea::gsa(fix, 1)); }
+        if fix.is_some_and(|f| f.n_bds > 0) { out(&nmea::gsa(fix, 2)); }
+        for sys in 0..3u8 {
             let mut iv: heapless::Vec<InView, NCH> = heapless::Vec::new();
-            for c in self.ch.iter().filter(|c| c.active && c.gal == gal) {
-                let e = if gal { self.gal_eph.get(c.prn as usize).and_then(|e| e.as_ref()) }
-                        else { self.eph[c.prn as usize].as_ref() };
+            for c in self.ch.iter().filter(|c| c.active && (c.bds as u8 * 2 + c.gal as u8) == sys) {
+                let e = match sys {
+                    0 => self.eph[c.prn as usize].as_ref(),
+                    1 => self.gal_eph.get(c.prn as usize).and_then(|e| e.as_ref()),
+                    _ => self.bds_eph.get(c.prn as usize).and_then(|e| e.as_ref()),
+                };
                 let el_az = match (self.last_fix.as_ref(), e) {
                     (Some(f), Some(e)) => {
                         let (el, az) = el_az(f.pos, e.position(f.t_rx).0);
@@ -486,12 +669,13 @@ impl Receiver {
                 };
                 let _ = iv.push(InView { prn: c.prn, el_az, cn0: Some(c.cn0) });
             }
-            if !gal || !iv.is_empty() { nmea::gsv(&iv, gal, &mut out); }
+            if sys == 0 || !iv.is_empty() { nmea::gsv(&iv, sys, &mut out); }
         }
         let sc = fix.and_then(|f| f.vel_enu).map(speed_course);
         out(&nmea::rmc(utc, fix, sc, gn));
         let used = fix.map_or(0, |f| f.n_used);
         let gal_used = fix.map_or(0, |f| f.n_gal);
-        out(&nmea::status(state, tracked, with_eph, used - gal_used, gal_tracked, gal_eph, gal_used));
+        let bds_used = fix.map_or(0, |f| f.n_bds);
+        out(&nmea::status(state, tracked, with_eph, used - gal_used - bds_used, gal_tracked, gal_eph, gal_used));
     }
 }

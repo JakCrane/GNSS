@@ -52,7 +52,7 @@ fn galileo_coarse_time_and_combined_fix() {
         cuc: field(prn, "cuc"), e: field(prn, "e"), cus: field(prn, "cus"), sqrt_a: field(prn, "sqrt_a"),
         toe: field(prn, "toe"), cic: field(prn, "cic"), omega0: field(prn, "omega0"), cis: field(prn, "cis"),
         i0: field(prn, "i0"), crc: field(prn, "crc"), omega: field(prn, "omega"), omegadot: field(prn, "omegadot"),
-        idot: field(prn, "idot"), tow_sf1: 0.0,
+        idot: field(prn, "idot"), tow_sf1: 0.0, bds: false, a_dot: 0.0, dn_dot: 0.0,
     };
     let x = nav::solve::geodetic_to_ecef(51.498182, -0.177348, 81.0);
     let t_rx = 55_956.123_456;                    // a GPS time in the run
@@ -81,7 +81,7 @@ fn galileo_coarse_time_and_combined_fix() {
         let tau_chips = (t_raw % 4e-3) * CHIP_RATE + PROMPT_LAG_CHIPS_GAL;
         let chip = tau_chips.floor() as u16 % 4092;
         let phase = ((tau_chips - tau_chips.floor()) * 65536.0) as u16;
-        let mc = MeasCh { gen: 1, k: 0, chip, phase, doppler: f64::NAN, cn0: 40.0 };
+        let mc = MeasCh { gen: 1, k: 0, chip, phase, doppler: f64::NAN, cn0: 40.0, carr: f64::NAN, carr_ticks: 0 };
         let xe = [x[0] + 30.0, x[1] - 30.0, x[2] + 25.0];
         let got = Receiver::t_raw_gal(e, &mc, xe, t_rx + 1e-6);
         println!("E{prn}: true t_raw {t_raw:.9}  recovered {got:.9}  (diff {:.1} ns)", (got - t_raw) * 1e9);
@@ -91,19 +91,19 @@ fn galileo_coarse_time_and_combined_fix() {
     let mut obs = vec![];
     for (prn, e) in &gps { obs.push((*prn, *e, synth_t_raw(e, x, t_rx, 0.0), false)); }
     for (prn, e) in &gal { obs.push((*prn, *e, synth_t_raw(e, x, t_rx, dg), true)); }
-    let list: Vec<Obs> = obs.iter().map(|(p, e, t, g)| Obs { prn: *p, eph: e, t_raw: *t, doppler: f64::NAN, gal: *g }).collect();
-    let f = solve(&list, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None }).unwrap();
+    let list: Vec<Obs> = obs.iter().map(|(p, e, t, g)| Obs { prn: *p, eph: e, t_raw: *t, doppler: f64::NAN, gal: *g, bds: false }).collect();
+    let f = solve(&list, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None, bds_prior: None }).unwrap();
     let err = ((f.pos[0]-x[0]).powi(2) + (f.pos[1]-x[1]).powi(2) + (f.pos[2]-x[2]).powi(2)).sqrt();
     println!("combined fix: {} sats ({} Galileo), position error {:.4} m, offset {:.3} m (planted {dg}), t_rx error {:.2} ns, PDOP {:.2}",
              f.n_used, f.n_gal, err, f.gal_offset_m, (f.t_rx - t_rx) * 1e9, f.pdop);
     assert_eq!(f.n_gal, gal.len());
     assert!(err < 0.01 && (f.gal_offset_m - dg).abs() < 0.01 && (f.t_rx - t_rx).abs() < 1e-10);
-    let g = solve(&list[..4], &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None }).unwrap();
+    let g = solve(&list[..4], &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None, bds_prior: None }).unwrap();
     println!("GPS only: PDOP {:.2} -> with Galileo {:.2}", g.pdop, f.pdop);
     // 3 GPS + 1 Galileo with the offset known: still a fix (impossible without the prior)
     let few: Vec<Obs> = vec![list[0], list[1], list[2], list[4]];
-    assert!(solve(&few, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None }).is_none());
-    let h = solve(&few, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: Some(dg) }).unwrap();
+    assert!(solve(&few, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None, bds_prior: None }).is_none());
+    let h = solve(&few, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: Some(dg), bds_prior: None }).unwrap();
     let err = ((h.pos[0]-x[0]).powi(2) + (h.pos[1]-x[1]).powi(2) + (h.pos[2]-x[2]).powi(2)).sqrt();
     println!("3 GPS + 1 Galileo with the offset prior: position error {:.4} m, PDOP {:.1}", err, h.pdop);
     assert!(err < 0.05);

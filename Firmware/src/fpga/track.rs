@@ -4,6 +4,12 @@ use super::config::{Correlators, CHIP_RATE, F_IF, F_L1};
 
 const T_GPS: f64 = 1e-3;         // one dump (GPS: 1 ms code period)
 const T_GAL: f64 = 4e-3;         // one dump (Galileo E1: 4 ms code period)
+const T_BDS: f64 = 10e-3;        // one dump (BeiDou B1C: 10 ms code period)
+// BeiDou B1C: 1 s FLL = 100 dumps (atan pull-in +-25 Hz: acquisition refines to a few Hz),
+// PLL 10 Hz, DLL over 2 dumps = 20 ms.
+const FLL_DUMPS_BDS: u32 = 100;
+const PLL_BW_BDS: f64 = 10.0;
+const DLL_N_BDS: u32 = 2;
 
 const DLL_BN: f64 = 1.0;         // Hz
 const DLL_N: u32 = 10;           // dumps summed per DLL update (10 ms)
@@ -33,6 +39,7 @@ pub struct Tracker {
     pub carrier_loop: bool,      // false = DLL only, carrier NCO fixed
     pub csign: f64,              // +1 from the mixer maths; flip if the FLL runs away
     pub gal: bool,               // Galileo E1 (4 ms dumps, BOC); else GPS L1 C/A
+    pub bds: bool,               // BeiDou B1C (10 ms dumps, BOC)
     e_sum: f64,
     l_sum: f64,
     n: u32,
@@ -45,7 +52,7 @@ impl Tracker {
     pub fn new(doppler: f64, carrier_loop: bool) -> Self {
         Self {
             doppler, carr_out: doppler, code_corr: 0.0, disc: 0.0, lock: 0.0,
-            carrier_loop, csign: 1.0, gal: false,
+            carrier_loop, csign: 1.0, gal: false, bds: false,
             e_sum: 0.0, l_sum: 0.0, n: 0, prev: None, last_dump: None, ms: 0,
         }
     }
@@ -55,8 +62,13 @@ impl Tracker {
         Self { gal: true, ..Self::new(doppler, true) }
     }
 
-    fn t(&self) -> f64 { if self.gal { T_GAL } else { T_GPS } }
-    fn fll_dumps(&self) -> u32 { if self.gal { FLL_DUMPS_GAL } else { FLL_MS } }
+    /// A BeiDou B1C tracker (carrier loop on, on the pilot; same BOC E/L spacing as Galileo).
+    pub fn new_bds(doppler: f64) -> Self {
+        Self { gal: true, bds: true, ..Self::new(doppler, true) }
+    }
+
+    fn t(&self) -> f64 { if self.bds { T_BDS } else if self.gal { T_GAL } else { T_GPS } }
+    fn fll_dumps(&self) -> u32 { if self.bds { FLL_DUMPS_BDS } else if self.gal { FLL_DUMPS_GAL } else { FLL_MS } }
 
     pub fn update(&mut self, c: &Correlators) {
         self.dll_update(c);
@@ -71,7 +83,7 @@ impl Tracker {
         self.l_sum += mag(c.il, c.ql);
         self.n += 1;
 
-        if self.n == if self.gal { DLL_N_GAL } else { DLL_N } {
+        if self.n == if self.bds { DLL_N_BDS } else if self.gal { DLL_N_GAL } else { DLL_N } {
             // + : signal arrives earlier than P -> speed the code up
             self.disc = (self.e_sum - self.l_sum) / (self.e_sum + self.l_sum);
             let tau = if self.gal { DLL_K_GAL } else { DLL_K_GPS } * self.disc;   // chips
@@ -112,7 +124,7 @@ impl Tracker {
             // Costas PLL: phase error in cycles, insensitive to the data bit sign (and, on
             // the Galileo pilot, to its secondary code)
             let e = if i != 0.0 { atan(q / i) / (2.0 * PI) } else { 0.0 };
-            let w0 = if self.gal { PLL_BW_GAL } else { PLL_BW } / 0.53;
+            let w0 = if self.bds { PLL_BW_BDS } else if self.gal { PLL_BW_GAL } else { PLL_BW } / 0.53;
             self.doppler -= s * (w0 * w0 * t * e + 4.0 * FLL_ASSIST_BW * t * f_err);
             self.carr_out = self.doppler - s * SQRT_2 * w0 * e;
         }

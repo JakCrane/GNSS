@@ -67,12 +67,12 @@ module top (
                                    : (i0_sync ? -3'sd3 : -3'sd1);
 
     // per-channel buses: channel i in bits [i*W +: W]
-    logic [NCH-1:0]    ch_reset, ch_gal, ch_slew_load, dump, code_we;
-    logic [8:0]        code_waddr;
+    logic [NCH-1:0]    ch_reset, ch_gal, ch_bds, ch_slew_load, dump, code_we;
+    logic [10:0]       code_waddr;
     logic [15:0]       code_wdata;
     logic [NCH*6-1:0]  ch_prn;
     logic [NCH*32-1:0] ch_code_fword, ch_carr_fword;
-    logic [NCH*16-1:0] ch_slew;
+    logic [NCH*18-1:0] ch_slew;
     logic [NCH*20-1:0] ie, qe, ip, qp, il, ql, ipd, qpd;
 
 // ---- measurement tick: every 100 ms, the same clock edge for every channel
@@ -84,19 +84,22 @@ module top (
         meas_div  <= (meas_div == 21'(MEAS_CLKS - 1)) ? '0 : meas_div + 1'b1;
     end
 
-    logic [NCH*12-1:0] chip_idx;
+    logic [NCH*14-1:0] chip_idx;
     logic [NCH*16-1:0] code_phase;
+    logic [NCH*24-1:0] carr_cyc;
+    logic [NCH*16-1:0] carr_frac;
 
     for (genvar i = 0; i < NCH; i++) begin : g_ch
         channel ch (
             .clk           (clk),
             .reset         (ch_reset[i]),
             .gal           (ch_gal[i]),
+            .bds           (ch_bds[i]),
             .prn           (ch_prn[i*6 +: 6]),
             .code_fword    (ch_code_fword[i*32 +: 32]),
             .carrier_fword (ch_carr_fword[i*32 +: 32]),
             .sample        (sample),
-            .slew          (ch_slew[i*16 +: 16]),
+            .slew          (ch_slew[i*18 +: 18]),
             .slew_load     (ch_slew_load[i]),
             .code_we       (code_we[i]),
             .code_waddr    (code_waddr),
@@ -109,8 +112,10 @@ module top (
             .early(), .prompt(), .late(), 
             .dump          (dump[i]),
             .epoch(),
-            .chip_idx(chip_idx[i*12 +: 12]),
-            .code_phase(code_phase[i*16 +: 16])
+            .chip_idx(chip_idx[i*14 +: 14]),
+            .code_phase(code_phase[i*16 +: 16]),
+            .carr_cyc(carr_cyc[i*24 +: 24]),
+            .carr_frac(carr_frac[i*16 +: 16])
         );
     end
 
@@ -142,8 +147,11 @@ module top (
         .ie(ie), .qe(qe), .ip(ip), .qp(qp), .il(il), .ql(ql),
         .ipd(ipd), .qpd(qpd),
         .meas_tick      (meas_tick),
+        .meas_div       (meas_div),
         .chip_idx       (chip_idx),
         .code_phase     (code_phase),
+        .carr_cyc       (carr_cyc),
+        .carr_frac      (carr_frac),
         .rf_busy        (rf_busy),
 
         .tx_byte        (tx_byte),
@@ -155,6 +163,7 @@ module top (
         
         .ch_reset       (ch_reset),
         .ch_gal         (ch_gal),
+        .ch_bds         (ch_bds),
         .code_we        (code_we),
         .code_waddr     (code_waddr),
         .code_wdata     (code_wdata),

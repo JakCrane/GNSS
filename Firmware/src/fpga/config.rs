@@ -25,6 +25,8 @@ const REG_CODE:      u8 = 0x12;   // code fword, then carrier fword
 const REG_SLEW:      u8 = 0x1A;   // u16 LE: delay the code by N samples
 const REG_RESULTS:   u8 = 0x20;   // 6 x int24 LE (ie qe ip qp il ql) + dump count
 const REG_DUMPCNT:   u8 = 0x32;   // 8-bit count of 1 ms dumps
+const REG_CARRMEAS:  u8 = 0x0D;   // streaming read: carrier latch, tick count then per channel cycles (u24) + fraction (u16)
+const REG_CAPTIME:   u8 = 0x0E;   // streaming read: last capture's start (tick count u8, samples after it u24)
 const REG_MEAS:      u8 = 0x40;   // tick count, then per channel: chip (u16 LE), phase (u16 LE), dumps (u8)
 
 const ID_VALUE:        u8 = 0x5A;
@@ -266,11 +268,16 @@ impl Fpga {
     /// mode (codes from the channel's code memory, BOC, 4 ms dumps); else GPS L1 C/A.
     /// All registers land together when CS goes high.
     pub async fn set_channel(&mut self, prn: u8, doppler_hz: f64, hold_reset: bool, gal: bool) -> Result<(), spi::Error> {
+        self.set_channel_b(prn, doppler_hz, hold_reset, gal, false).await
+    }
+
+    /// As `set_channel`, with BeiDou B1C mode (`bds`: 10230-chip codes from the memory).
+    pub async fn set_channel_b(&mut self, prn: u8, doppler_hz: f64, hold_reset: bool, gal: bool, bds: bool) -> Result<(), spi::Error> {
         let carr = fword(F_IF + doppler_hz).to_le_bytes();
         let code = fword(CHIP_RATE * (1.0 + doppler_hz / F_L1)).to_le_bytes();
 
         let mut b = [0u8; 10];
-        b[0] = hold_reset as u8 | (gal as u8) << 1;   // 0x10 CTRL bit 0 reset, bit 1 Galileo
+        b[0] = hold_reset as u8 | (gal as u8) << 1 | (bds as u8) << 2;   // 0x10 CTRL: reset, Galileo, BeiDou
         b[1] = prn;                         // 0x11 PRN
         b[2..6].copy_from_slice(&code);     // 0x12..0x15
         b[6..10].copy_from_slice(&carr);    // 0x16..0x19
@@ -363,8 +370,8 @@ impl Fpga {
     }
     
     /// Delay the local code by `samples` (1 sample = 1/16 chip).
-    pub async fn slew(&mut self, samples: u16) -> Result<(), spi::Error> {
-        self.write_regs(REG_SLEW, &samples.to_le_bytes()).await
+    pub async fn slew(&mut self, samples: u32) -> Result<(), spi::Error> {
+        self.write_regs(REG_SLEW, &samples.to_le_bytes()[..3]).await
     }
 
     pub async fn wait_dumps(&mut self, n: u8) -> Result<(), spi::Error> {
@@ -392,7 +399,7 @@ impl Fpga {
         let mut total = 0u64;
 
         for k in 1..=N {
-            self.slew(STEP).await?;
+            self.slew(STEP as u32).await?;
             self.wait_dumps(1).await?;         // this dump straddled the slew: skip it
             let mut p = 0u64;
             for _ in 0..dwell {
@@ -405,7 +412,7 @@ impl Fpga {
         }
 
         // N steps took us a full period round, back to the start; slew forward to the best one
-        self.slew(best.0 * STEP).await?;
+        self.slew((best.0 * STEP) as u32).await?;
         self.wait_dumps(2).await?;
         Ok((best.0, best.1, total / N as u64))
     }
@@ -430,6 +437,18 @@ impl Fpga {
 
     pub async fn read_meas(&mut self, out: &mut [u8]) -> Result<(), spi::Error> {
         self.read_regs(REG_MEAS, out).await
+    }
+
+    /// When the last capture started: (tick count, samples after that tick).
+    pub async fn read_captime(&mut self) -> Result<(u8, u32), spi::Error> {
+        let mut b = [0u8; 4];
+        self.read_regs(REG_CAPTIME, &mut b).await?;
+        Ok((b[0], u32::from_le_bytes([b[1], b[2], b[3], 0])))
+    }
+
+    /// The carrier-phase latch taken at the same tick as `read_meas` (RTK).
+    pub async fn read_carr(&mut self, out: &mut [u8]) -> Result<(), spi::Error> {
+        self.read_regs(REG_CARRMEAS, out).await
     }
 }
 

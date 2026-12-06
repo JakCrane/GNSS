@@ -14,8 +14,11 @@ module regs #(
     input  logic [NCH*20-1:0] ie, qe, ip, qp, il, ql,
     input  logic [NCH*20-1:0] ipd, qpd,         // Galileo data prompt (0 in GPS mode)
     input  logic              meas_tick,
-    input  logic [NCH*12-1:0] chip_idx,
+    input  logic [20:0]       meas_div,         // samples since the last tick
+    input  logic [NCH*14-1:0] chip_idx,
     input  logic [NCH*16-1:0] code_phase,
+    input  logic [NCH*24-1:0] carr_cyc,         // carrier replica phase (RTK), see mixer.sv
+    input  logic [NCH*16-1:0] carr_frac,
     input  logic              rf_busy,          // MAX2769 3-wire word still going out
 
     output logic [7:0] tx_byte,
@@ -24,13 +27,14 @@ module regs #(
     output logic       cap_next,
     output logic [NCH-1:0]    ch_reset,
     output logic [NCH-1:0]    ch_gal,           // 1: channel in Galileo E1 mode
+    output logic [NCH-1:0]    ch_bds,           // 1: channel in BeiDou B1C mode
     output logic [NCH-1:0]    code_we,          // Galileo code memory write, one channel
-    output logic [8:0]        code_waddr,
+    output logic [10:0]       code_waddr,
     output logic [15:0]       code_wdata,
     output logic [NCH*6-1:0]  ch_prn,
     output logic [NCH*32-1:0] ch_code_fword,
     output logic [NCH*32-1:0] ch_carr_fword,
-    output logic [NCH*16-1:0] ch_slew,
+    output logic [NCH*18-1:0] ch_slew,
     output logic [NCH-1:0]    ch_slew_load,
     output logic [31:0]       rf_word,          // to rf3w: data[27:0], address[3:0]
     output logic              rf_start
@@ -50,15 +54,19 @@ module regs #(
                                                   // STATUS bit 2 = still sending.
     localparam logic [6:0] A_CODEMEM   = 7'h0C;   // write (streaming) to channel `sel`'s Galileo code
                                                   // memory: [word addr lo, hi] then byte pairs
-                                                  // (E1-C byte, E1-B byte), one 16-bit word each
+                                                  // (pilot byte, data byte), one 16-bit word each
+                                                  // (11-bit word address: B1C needs 1279 words)
+    localparam logic [6:0] A_CARRMEAS  = 7'h0D;   // read (streaming): carrier-phase latch, taken at
+                                                  // the same tick as A_MEAS: tick count, then per
+                                                  // channel cycles (u24 LE) + fraction (u16 LE)
 
     localparam logic [6:0] A_CH_SEL    = 7'h0F;   // which channel 0x10..0x32 refer to
     // DLL fix
-    localparam logic [6:0] A_CH_CTRL   = 7'h10;   // bit 0 = hold channel in reset, bit 1 = Galileo E1 mode
+    localparam logic [6:0] A_CH_CTRL   = 7'h10;   // bit 0 = hold in reset, bit 1 = Galileo E1, bit 2 = BeiDou B1C
     localparam logic [6:0] A_CH_PRN    = 7'h11;
     localparam logic [6:0] A_CODE      = 7'h12;   // 4 bytes LE: 0x12..0x15
     localparam logic [6:0] A_CARR      = 7'h16;   // 4 bytes LE: 0x16..0x19
-    localparam logic [6:0] A_SLEW      = 7'h1A;   // 2 bytes LE: 0x1A..0x1B, high byte arms it
+    localparam logic [6:0] A_SLEW      = 7'h1A;   // 3 bytes LE: 0x1A..0x1C (18 bits), the third arms it
 
     localparam logic [6:0] A_RESULTS   = 7'h20;   // 6 x int24 LE + dump count + 2 x int24: 0x20..0x38
     localparam logic [6:0] A_DUMPCNT   = 7'h32;   //   (0x33..0x38: Galileo data prompt I, Q)
@@ -68,6 +76,10 @@ module regs #(
     localparam int         MEAS_BYTES = 1 + 5 * NCH;
     localparam logic [6:0] A_MEAS_END = A_MEAS + 7'(MEAS_BYTES - 1);
 
+    localparam int         CARR_BYTES = 1 + 5 * NCH;
+    localparam logic [6:0] A_CAPTIME  = 7'h0E;    // read (streaming) 4 bytes: when the last capture
+                                                  // started: tick count, then samples since that
+                                                  // tick (u24 LE) - places a capture on the latch grid
     localparam int         RES_BYTES = 25;
     localparam int         ALL_BYTES = RES_BYTES * NCH;
 
@@ -79,7 +91,7 @@ module regs #(
 
     // streaming addresses stay put: every byte of the frame goes to / comes from the same port
     wire       stream_addr = (addr == A_CAPDATA) || (addr == A_ALLRES) || (addr == A_NCO_ALL)
-                          || (addr == A_CODEMEM);
+                          || (addr == A_CODEMEM) || (addr == A_CARRMEAS) || (addr == A_CAPTIME);
     wire [6:0] next_addr   = stream_addr ? addr : addr + 1'b1;
     wire [6:0] rd_addr     = rx_first ? hdr_addr : next_addr;
 
@@ -103,7 +115,7 @@ module regs #(
     end
 
     // ---------------------------------------------------------------- channel select
-    // Writes to 0x10..0x1B and reads of 0x20..0x32 go to channel `sel`. A write frame
+    // Writes to 0x10..0x1C and reads of 0x20..0x32 go to channel `sel`. A write frame
     // starting at 0x0F selects and configures in one go: [sel, ctrl, prn, code, carr, slew].
     logic [2:0] sel = '0;
     wire        sel_ok = (32'(sel) < NCH);
@@ -135,10 +147,11 @@ module regs #(
     // channel never sees half a frequency word.
     logic [NCH-1:0]    sh_rst  = '1;                       // start held in reset
     logic [NCH-1:0]    sh_gal  = '0;                       // start in GPS mode
+    logic [NCH-1:0]    sh_bds  = '0;
     logic [NCH*6-1:0]  sh_prn  = '0;
     logic [NCH*32-1:0] sh_code = {NCH{32'h1000_0000}};     // nominal 1.023 MHz
     logic [NCH*32-1:0] sh_carr = {NCH{32'h4000_0000}};     // nominal 4.092 MHz
-    logic [NCH*16-1:0] sh_slew = '0;
+    logic [NCH*18-1:0] sh_slew = '0;
 
     always_ff @(posedge clk) begin
         if (wr) begin
@@ -148,6 +161,7 @@ module regs #(
                     A_CH_CTRL:     begin
                                        sh_rst[sel] <= rx_byte[0];
                                        sh_gal[sel] <= rx_byte[1];
+                                       sh_bds[sel] <= rx_byte[2];
                                    end
                     A_CH_PRN:      sh_prn [sel*6 +: 6]           <= rx_byte[5:0];
                     A_CODE + 7'd0: sh_code[sel*32 +  0 +: 8]     <= rx_byte;
@@ -158,8 +172,9 @@ module regs #(
                     A_CARR + 7'd1: sh_carr[sel*32 +  8 +: 8]     <= rx_byte;
                     A_CARR + 7'd2: sh_carr[sel*32 + 16 +: 8]     <= rx_byte;
                     A_CARR + 7'd3: sh_carr[sel*32 + 24 +: 8]     <= rx_byte;
-                    A_SLEW + 7'd0: sh_slew[sel*16 +  0 +: 8]     <= rx_byte;
-                    A_SLEW + 7'd1: sh_slew[sel*16 +  8 +: 8]     <= rx_byte;
+                    A_SLEW + 7'd0: sh_slew[sel*18 +  0 +: 8]     <= rx_byte;
+                    A_SLEW + 7'd1: sh_slew[sel*18 +  8 +: 8]     <= rx_byte;
+                    A_SLEW + 7'd2: sh_slew[sel*18 + 16 +: 2]     <= rx_byte[1:0];
                     default: ;
                 endcase
             end
@@ -179,7 +194,7 @@ module regs #(
         if (frame_end) begin
             slew_load_r <= slew_pend;
             slew_pend   <= '0;
-        end else if (wr && sel_ok && addr == A_SLEW + 7'd1) begin
+        end else if (wr && sel_ok && addr == A_SLEW + 7'd2) begin
             slew_pend[sel] <= 1'b1;
         end
     end
@@ -187,6 +202,7 @@ module regs #(
     // live registers: all channels copied at every frame end (unwritten ones don't change)
     logic [NCH-1:0]    rst_r  = '1;
     logic [NCH-1:0]    gal_r  = '0;
+    logic [NCH-1:0]    bds_r  = '0;
     logic [NCH*6-1:0]  prn_r  = '0;
     logic [NCH*32-1:0] code_r = {NCH{32'h1000_0000}};
     logic [NCH*32-1:0] carr_r = {NCH{32'h4000_0000}};
@@ -194,6 +210,7 @@ module regs #(
         if (frame_end) begin
             rst_r  <= sh_rst;
             gal_r  <= sh_gal;
+            bds_r  <= sh_bds;
             prn_r  <= sh_prn;
             code_r <= sh_code;
             carr_r <= sh_carr;
@@ -202,6 +219,7 @@ module regs #(
 
     assign ch_reset      = rst_r;
     assign ch_gal        = gal_r;
+    assign ch_bds        = bds_r;
     assign ch_prn        = prn_r;
     assign ch_code_fword = code_r;
     assign ch_carr_fword = carr_r;
@@ -237,10 +255,10 @@ module regs #(
     // up. The whole 1023-byte-per-code table is 512 words; the MCU sends it in chunks.
     // (Hold the channel in reset while loading: the memory is read every chip.)
     logic [10:0] cm_ptr   = '0;         // byte number in the frame
-    logic [8:0]  cm_addr  = '0;
+    logic [10:0] cm_addr  = '0;
     logic [7:0]  cm_c     = '0;
     logic        cm_we_r  = 1'b0;
-    logic [8:0]  cm_waddr = '0;
+    logic [10:0] cm_waddr = '0;
     logic [15:0] cm_wdata = '0;
 
     always_ff @(posedge clk) begin
@@ -250,7 +268,7 @@ module regs #(
         end else if (wr && addr == A_CODEMEM) begin
             if (cm_ptr != '1) cm_ptr <= cm_ptr + 1'b1;
             if (cm_ptr == 0)         cm_addr[7:0] <= rx_byte;
-            else if (cm_ptr == 1)    cm_addr[8]   <= rx_byte[0];
+            else if (cm_ptr == 1)    cm_addr[10:8] <= rx_byte[2:0];
             else if (!cm_ptr[0])     cm_c         <= rx_byte;        // even: E1-C byte
             else begin                                               // odd: E1-B byte, write
                 cm_we_r  <= sel_ok;
@@ -332,7 +350,7 @@ module regs #(
     // On meas_tick, every channel's code position is copied on the same clock edge.
     // Byte k of the block is meas[k*8 +: 8]; multi-byte values little-endian.
     //   0         tick count
-    //   1+5i, 2+5i  chip index (12 bits: 0..1022 GPS, 0..4091 Galileo)
+    //   1+5i, 2+5i  chip index (14 bits: 0..1022 GPS, 0..4091 Galileo, 0..10229 B1C)
     //   3+5i, 4+5i  code NCO phase (top 16 bits)
     //   5+5i        dump count at the tick
     logic [7:0]              tick_cnt = '0;
@@ -343,7 +361,7 @@ module regs #(
             tick_cnt   <= tick_cnt + 1'b1;
             meas[7:0]  <= tick_cnt + 1'b1;
             for (int i = 0; i < NCH; i++) begin
-                meas[(1 + 5*i)*8 +: 16] <= {4'b0, chip_idx[i*12 +: 12]};
+                meas[(1 + 5*i)*8 +: 16] <= {2'b0, chip_idx[i*14 +: 14]};
                 meas[(3 + 5*i)*8 +: 16] <= code_phase[i*16 +: 16];
                 // + dump[i]: if this channel dumps on the same clock, chip_idx is already 0
                 // but dump_cnt only goes up next clock, so add it here to keep them consistent
@@ -360,12 +378,60 @@ module regs #(
     wire [MEAS_BYTES*8-1:0] meas_rd  = rx_first ? meas : meas_snap;
     wire [6:0]              meas_idx = rd_addr - A_MEAS;
 
+    // ---------------------------------------------------------------- carrier-phase latch
+    // Same tick, same clock edge as the code latch above; read through A_CARRMEAS.
+    //   0          tick count (to check it is the same tick as A_MEAS)
+    //   1+5i..3+5i  whole carrier cycles (mod 2^24)
+    //   4+5i, 5+5i  fraction of a cycle x 65536
+    logic [CARR_BYTES*8-1:0] carr = '0;
+    always_ff @(posedge clk) begin
+        if (meas_tick) begin
+            carr[7:0] <= tick_cnt + 1'b1;
+            for (int i = 0; i < NCH; i++) begin
+                carr[(1 + 5*i)*8 +: 24] <= carr_cyc[i*24 +: 24];
+                carr[(4 + 5*i)*8 +: 16] <= carr_frac[i*16 +: 16];
+            end
+        end
+    end
+
+    logic [CARR_BYTES*8-1:0] carr_snap = '0;
+    always_ff @(posedge clk)
+        if (rx_first) carr_snap <= carr;
+
+    logic [7:0] carr_ptr = '0;
+    always_ff @(posedge clk)
+        if (rx_first)                                                     carr_ptr <= 8'd1;
+        else if (rx_valid && addr == A_CARRMEAS && carr_ptr != 8'hFF)    carr_ptr <= carr_ptr + 1'b1;
+
+    wire [7:0]              carr_idx = rx_first ? 8'd0 : carr_ptr;
+
+    // ---------------------------------------------------------------- capture time stamp
+    // At a capture start: which tick it follows and how many samples after it. (Started on
+    // a tick's own clock edge, tick_cnt hasn't moved yet: count that tick.)
+    logic [31:0] cap_time = '0;
+    always_ff @(posedge clk)
+        if (cap_start) cap_time <= {3'b0, meas_div, meas_tick ? tick_cnt + 1'b1 : tick_cnt};
+    logic [31:0] cap_time_snap = '0;
+    always_ff @(posedge clk)
+        if (rx_first) cap_time_snap <= cap_time;
+    logic [2:0] ct_ptr = '0;
+    always_ff @(posedge clk)
+        if (rx_first)                                              ct_ptr <= 3'd1;
+        else if (rx_valid && addr == A_CAPTIME && ct_ptr != 3'd7)  ct_ptr <= ct_ptr + 1'b1;
+    wire [2:0]  ct_idx = rx_first ? 3'd0 : ct_ptr;
+    wire [31:0] ct_rd  = rx_first ? cap_time : cap_time_snap;
+    wire [CARR_BYTES*8-1:0] carr_rd  = rx_first ? carr : carr_snap;
+
     // ---------------------------------------------------------------- read mux
     always_comb begin
         if (rd_addr >= A_RESULTS && rd_addr <= A_RES_END) begin
             tx_byte = results[res_idx*8 +: 8];               // byte number res_idx
         end else if (rd_addr >= A_MEAS && rd_addr <= A_MEAS_END) begin
             tx_byte = meas_rd[meas_idx*8 +: 8];
+        end else if (rd_addr == A_CAPTIME) begin
+            tx_byte = (ct_idx < 3'd4) ? ct_rd[ct_idx*8 +: 8] : 8'h00;
+        end else if (rd_addr == A_CARRMEAS) begin
+            tx_byte = (32'(carr_idx) < CARR_BYTES) ? carr_rd[carr_idx*8 +: 8] : 8'h00;
         end else if (rd_addr == A_ALLRES) begin
             tx_byte = (32'(all_idx) < ALL_BYTES) ? all_rd[all_idx*8 +: 8] : 8'h00;
         end else begin

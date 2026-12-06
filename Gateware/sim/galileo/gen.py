@@ -20,7 +20,7 @@ info = {}
 fd = 1000.0
 rate = 1.023e6 * (1 + fd / L1)
 A = 0.25                       # signal amplitude vs noise sigma 1: ~ 45 dB-Hz-ish after 4 ms
-n = np.arange(420_000)
+n = np.arange(720_000)
 phi0 = 0.7
 # ---- Galileo E1, PRN 21
 prn = 21
@@ -75,6 +75,40 @@ bits = rng.choice([-1, 1], int(ms.max() - ms.min()) // 20 + 3)
 g = ca[chip] * bits[(ms - ms.min()) // 20]
 x = A * np.sqrt(0.5) * g * np.cos(2 * np.pi * (F_IF + fd) * n / FS + phi0) + rng.standard_normal(len(n))
 write("gps_samples.hex", quantise(x))
+# ---- BeiDou B1C, PRN C23: data (1/4 power) on cos, pilot BOC(1,1) part on sin
+#      (quadrature), 100 sym/s data, pilot secondary code (here random +-1 per period)
+sys.path.insert(0, "/home/jak/Documents/Projects/GNSS/Sims")
+import beidou_acquire as ba
+prn = 23
+cd = ba.weil(ba.B1CD_PH, ba.B1CD_TR, prn).astype(int)
+cpl = ba.weil(ba.B1CP_PH, ba.B1CP_TR, prn).astype(int)
+cp_ = (n - n0) * rate / FS
+chip_all = np.floor(cp_).astype(np.int64)
+chip = chip_all % 10230
+period = chip_all // 10230
+sub = np.where(cp_ - np.floor(cp_) < 0.5, 1, -1)
+pidx = period - period.min()
+db = rng.choice([-1, 1], int(pidx.max()) + 2)
+sc = rng.choice([-1, 1], int(pidx.max()) + 2)
+ph = 2 * np.pi * (F_IF + fd) * n / FS + phi0
+x = A * (0.5 * cd[chip] * sub * db[pidx] * np.cos(ph) + np.sqrt(3) / 2 * cpl[chip] * sub * sc[pidx] * np.sin(ph)) \
+    + rng.standard_normal(len(n))
+write("bds_samples.hex", quantise(x))
+def mem_words(pilot, data):     # word k = {pilot byte k, data byte k}, first chip in the MSB, bit 1 = -1
+    out = []
+    for k in range(2048):
+        hb = lb = 0
+        for j in range(8):
+            i = 8 * k + j
+            hb = (hb << 1) | (int(pilot[i] < 0) if i < 10230 else 0)
+            lb = (lb << 1) | (int(data[i] < 0) if i < 10230 else 0)
+        out.append((hb << 8) | lb)
+    return out
+open("bds_code23.hex", "w").write("\n".join("%04x" % w for w in mem_words(cpl, cd)) + "\n")
+open("bds_code24.hex", "w").write("\n".join("%04x" % w for w in mem_words(
+    ba.weil(ba.B1CP_PH, ba.B1CP_TR, 24), ba.weil(ba.B1CD_PH, ba.B1CD_TR, 24))) + "\n")
+p0 = int(-period.min())
+info["bds_expect"] = [int(db[p0 + k] * sc[p0 + k]) for k in range(4)]
 info["code_fword"] = int(round(rate / FS * 2**32))
 info["carr_fword"] = int(round((F_IF + fd) / FS * 2**32))
 info["n0"] = n0

@@ -23,11 +23,13 @@ use nav::receiver::MeasEpoch;
 pub enum NavMsg {
     /// Channel `ch` is now tracking `prn` with its carrier loop locked; bits from this
     /// generation on belong to it.
-    Start { ch: u8, prn: u8, gen: u32, gal: bool },
+    Start { ch: u8, prn: u8, gen: u32, gal: bool, bds: bool },
     Stop { ch: u8 },
     Bit { ch: u8, gen: u32, k: u64, soft: i32 },
     /// Galileo: one I/NAV symbol (the data prompt of one 4 ms dump)
     Sym { ch: u8, gen: u32, k: u64, soft: i32 },
+    /// BeiDou: one B-CNAV1 symbol (the data prompt's quadrature arm, one 10 ms dump)
+    BSym { ch: u8, gen: u32, k: u64, soft: i32 },
 }
 
 pub static NAV_MSG: Channel<Cs, NavMsg, 128> = Channel::new();
@@ -53,6 +55,19 @@ pub struct GalCandidate {
     pub capture: u32,       // which capture (its reference channel is needed to line it up)
 }
 pub static GAL_FOUND: Channel<Cs, GalCandidate, 16> = Channel::new();
+/// A BeiDou B1C satellite found in a capture (`capture`: the capture's id, whose start the
+/// FPGA time-stamped on the latch grid: that places the code, no reference channel needed).
+#[derive(Clone, Copy, Debug)]
+pub struct BdsCandidate {
+    pub prn: u8,
+    pub doppler: f32,
+    pub code_phase: f32,    // chips: the code period started this long after the capture start
+    pub ratio: f32,
+    pub capture: u32,
+}
+pub static BDS_FOUND: Channel<Cs, BdsCandidate, 16> = Channel::new();
+/// BeiDou on (default) / off (command "bds off").
+pub static BDS_ENABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// Aiding: satellites predicted from the latest fix + ephemerides (GPS and Galileo), with
 /// where their code is at a given latch tick - lined up directly, no acquisition needed.
 pub static PRED: Channel<Cs, nav::receiver::Pred, 24> = Channel::new();
@@ -81,6 +96,8 @@ pub struct CaptureBuf {
     exclude: AtomicU32,                  // bit p-1 set: PRN p is already tracked, skip it
     gal_exclude: [AtomicU32; 2],         // same for Galileo (bit p of the 64-bit mask, in halves)
     gal_id: AtomicU32,                   // 0: no Galileo search; else the capture's id
+    bds_exclude: [AtomicU32; 2],
+    bds_id: AtomicU32,                   // 0: no BeiDou search; else the capture's id
     buf: UnsafeCell<[u8; CAPTURE_BYTES]>,
 }
 unsafe impl Sync for CaptureBuf {}
@@ -94,6 +111,7 @@ impl CaptureBuf {
     const fn new() -> Self {
         Self { state: AtomicU8::new(FREE), exclude: AtomicU32::new(0),
                gal_exclude: [AtomicU32::new(0), AtomicU32::new(0)], gal_id: AtomicU32::new(0),
+               bds_exclude: [AtomicU32::new(0), AtomicU32::new(0)], bds_id: AtomicU32::new(0),
                buf: UnsafeCell::new([0; CAPTURE_BYTES]) }
     }
 
@@ -106,7 +124,10 @@ impl CaptureBuf {
 
     /// Tracking: the buffer is full; hand it to nav. `gal_id` != 0: also search Galileo
     /// (it names the capture; its reference channel lines the satellites up later).
-    pub fn finish_fill(&self, exclude: u32, gal_exclude: u64, gal_id: u32) {
+    pub fn finish_fill(&self, exclude: u32, gal_exclude: u64, gal_id: u32, bds_exclude: u64, bds_id: u32) {
+        self.bds_exclude[0].store(bds_exclude as u32, Release);
+        self.bds_exclude[1].store((bds_exclude >> 32) as u32, Release);
+        self.bds_id.store(bds_id, Release);
         self.exclude.store(exclude, Release);
         self.gal_exclude[0].store(gal_exclude as u32, Release);
         self.gal_exclude[1].store((gal_exclude >> 32) as u32, Release);
@@ -120,11 +141,13 @@ impl CaptureBuf {
     }
 
     /// Nav: take a filled buffer: (samples, GPS PRNs to skip, Galileo PRNs to skip, Galileo id).
-    pub fn take(&self) -> Option<(&[u8; CAPTURE_BYTES], u32, u64, u32)> {
+    pub fn take(&self) -> Option<(&[u8; CAPTURE_BYTES], u32, u64, u32, u64, u32)> {
         self.state.compare_exchange(READY, BUSY, AcqRel, Acquire).ok()?;
         Some((unsafe { &*self.buf.get() }, self.exclude.load(Acquire),
               self.gal_exclude[0].load(Acquire) as u64 | (self.gal_exclude[1].load(Acquire) as u64) << 32,
-              self.gal_id.load(Acquire)))
+              self.gal_id.load(Acquire),
+              self.bds_exclude[0].load(Acquire) as u64 | (self.bds_exclude[1].load(Acquire) as u64) << 32,
+              self.bds_id.load(Acquire)))
     }
 
     /// Nav: done with it.

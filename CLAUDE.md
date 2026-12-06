@@ -9,6 +9,10 @@ maths in `Firmware/nav/`), with Python analysis tools in `Sims/`.
 - Board output: NMEA + `$PGNSS,...` status lines on the USB serial port (auto mode).
   Command list and sentence meanings: top of `Firmware/src/main.rs`.
 - Logging outdoors: `python3 Sims/log_board.py`; raw-data runs: `Sims/field.sh` (track.py).
+- BeiDou B1C (C19-C46) is acquired, tracked, decoded (B-CNAV1, LDPC) and used in fixes alongside
+  GPS and Galileo; serial command `bds off` / `bds on` (default on). Status: `$PGNSS,BDS`, `BACQ`, `BSRCH`.
+- RTK (carrier phase, L1): the board sends `$PGNSS,RAW/RAWS`; `python3 Sims/rinex.py <log>` makes
+  RINEX for RTKLIB (`Sims/rtk/static_l1.conf`). How-to: `Docs/rtk.md`.
 
 ## RF front end (MAX2769B) settings
 

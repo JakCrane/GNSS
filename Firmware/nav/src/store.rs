@@ -12,7 +12,7 @@ use crate::receiver::GAL_MAX_PRN;
 use crate::solve::V3;
 
 pub const MAGIC: u32 = 0x474E_5353;      // "GNSS"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Largest serialised size (header excluded): 33 + 37 ephemerides and the rest.
 pub const MAX_BYTES: usize = 16 * 1024 - 32;
 
@@ -26,12 +26,14 @@ pub struct Saved {
     pub leap: i32,
     pub gps: [Option<Ephemeris>; 33],
     pub gal: [Option<Ephemeris>; GAL_MAX_PRN + 1],
+    /// BeiDou (PRN, ephemeris): only as many as fit after GPS and Galileo
+    pub bds: heapless::Vec<(u8, Ephemeris), 12>,
 }
 
 impl Default for Saved {
     fn default() -> Self {
         Self { week: 0, tow: 0.0, pos: None, gal_offset: None, iono: None, leap: 18,
-               gps: [None; 33], gal: [None; GAL_MAX_PRN + 1] }
+               gps: [None; 33], gal: [None; GAL_MAX_PRN + 1], bds: heapless::Vec::new() }
     }
 }
 
@@ -58,10 +60,10 @@ impl R<'_> {
 }
 
 fn put_eph(w: &mut W, e: &Ephemeris) -> Option<()> {
-    w.put(&[e.gal as u8, e.ura, e.health, e.iode])?;
+    w.put(&[e.gal as u8 | (e.bds as u8) << 1, e.ura, e.health, e.iode])?;
     w.u32(e.wn as u32 | (e.iodc as u32) << 16)?;
     for v in [e.tgd, e.toc, e.af0, e.af1, e.af2, e.crs, e.dn, e.m0, e.cuc, e.e, e.cus, e.sqrt_a,
-              e.toe, e.cic, e.omega0, e.cis, e.i0, e.crc, e.omega, e.omegadot, e.idot, e.tow_sf1] {
+              e.toe, e.cic, e.omega0, e.cis, e.i0, e.crc, e.omega, e.omegadot, e.idot, e.tow_sf1, e.a_dot, e.dn_dot] {
         w.f64(v)?;
     }
     Some(())
@@ -70,10 +72,10 @@ fn put_eph(w: &mut W, e: &Ephemeris) -> Option<()> {
 fn get_eph(r: &mut R) -> Option<Ephemeris> {
     let [gal, ura, health, iode] = r.get::<4>()?;
     let x = r.u32()?;
-    let mut f = [0f64; 22];
+    let mut f = [0f64; 24];
     for v in f.iter_mut() { *v = r.f64()?; }
     Some(Ephemeris {
-        gal: gal != 0, wn: x as u16, ura, health, iodc: (x >> 16) as u16, iode,
+        gal: gal & 1 != 0, bds: gal & 2 != 0, a_dot: f[22], dn_dot: f[23], wn: x as u16, ura, health, iodc: (x >> 16) as u16, iode,
         tgd: f[0], toc: f[1], af0: f[2], af1: f[3], af2: f[4], crs: f[5], dn: f[6], m0: f[7],
         cuc: f[8], e: f[9], cus: f[10], sqrt_a: f[11], toe: f[12], cic: f[13], omega0: f[14],
         cis: f[15], i0: f[16], crc: f[17], omega: f[18], omegadot: f[19], idot: f[20], tow_sf1: f[21],
@@ -101,6 +103,13 @@ impl Saved {
             }
             w.put(&[0xFF])?;                 // end of this system's list
         }
+        // BeiDou: as many as fit (each ~205 bytes), leaving room for the end mark
+        for (prn, e) in self.bds.iter() {
+            if w.n + 1 + 4 + 4 + 24 * 8 + 1 > w.b.len() { break; }
+            w.put(&[*prn])?;
+            put_eph(&mut w, e)?;
+        }
+        w.put(&[0xFF])?;
         Some(w.n)
     }
 
@@ -116,11 +125,12 @@ impl Saved {
         if has_pos != 0 { s.pos = Some(p); }
         if has_off != 0 { s.gal_offset = Some(off); }
         if has_io != 0 { s.iono = Some(io); }
-        for sys in 0..2 {
+        for sys in 0..3 {
             loop {
                 let [prn] = r.get::<1>()?;
                 if prn == 0xFF { break; }
                 let e = get_eph(&mut r)?;
+                if sys == 2 { let _ = s.bds.push((prn, e)); continue; }
                 let slot = if sys == 0 { s.gps.get_mut(prn as usize)? } else { s.gal.get_mut(prn as usize)? };
                 *slot = Some(e);
             }

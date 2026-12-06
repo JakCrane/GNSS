@@ -33,6 +33,14 @@ use crate::usb;
 pub const NCH: usize = 8;      // must match the bitstream ("nch:" on connect)
 const _: () = assert!(NCH <= fpga::MAX_CH && NCH == nav::consts::NCH);
 const MEAS_BYTES: usize = 1 + 5 * NCH;   // must match regs.sv
+const CARR_BYTES: usize = 1 + 5 * NCH;   // carrier latch (regs.sv A_CARRMEAS)
+/// IF cycles in one 0.1 s tick: the carrier NCO counts IF + Doppler, and the IF is exactly
+/// a quarter of the sample clock (fword 2^30), so 1636800 / 4 per tick.
+const IF_CYCLES_PER_TICK: f64 = 409_200.0;
+/// Carrier count sanity: a tick's Doppler cycles vs the loop's frequency x 0.1 s.
+const CARR_MAX_ERR_CYC: f64 = 5.0;
+/// PLL lock indicator (smoothed cos 2*phase error) below this = phase not trusted.
+const CARR_LOCK_MIN: f64 = 0.4;
 /// Shortest time between tracking passes. Every channel dumps once per ms, so passes just
 /// under 1 ms apart see each dump once, and the gap leaves the other tasks time to run.
 const PASS_MIN_US: u64 = 900;
@@ -91,8 +99,15 @@ const CHIPS_PER_S: f64 = 1.023e6;
 const AID_WIN_GPS: f64 = 4.0;
 const AID_WIN_GAL: f64 = 3.0;
 const AID_MIN_RATIO: f64 = 4.0;
-/// Predictions older than this (latch ticks) are dropped.
-const PRED_MAX_AGE_TICKS: u32 = 200;
+/// Predictions older than this (latch ticks) are dropped (BeiDou capture candidates can be
+/// a few tens of seconds old by the time the search finishes).
+const PRED_MAX_AGE_TICKS: u32 = 600;
+/// BeiDou B1C: 10 ms code periods (10230 chips x 16 samples); window peak / mean needed;
+/// dumps per C/N0 window (1 s).
+const BDS_PERIOD_SAMPLES: u32 = 10230 * 16;
+const BDS_MIN_RATIO: f64 = 5.0;
+const BDS_LOST_WINDOW: u32 = 100;
+const BDS_WORDS: u16 = nav::bds::IMAGE_WORDS as u16;
 const L1_HZ: f64 = 1575.42e6;
 
 /// The FPGA driver crosses to the high-priority executor once, at start-up.
@@ -107,7 +122,7 @@ pub struct Banner {
 }
 
 struct Search {
-    first: u16,          // samples to slew before the first step (GPS: one step)
+    first: u32,          // samples to slew before the first step (GPS: one step)
     step: u16,           // samples per step
     n_steps: u16,
     dwell: u8,           // dumps summed per step
@@ -125,15 +140,16 @@ struct Search {
 impl Search {
     /// GPS: once round the code period in half-chip steps.
     fn new() -> Self {
-        Self { first: SEARCH_STEP, step: SEARCH_STEP, n_steps: SEARCH_N, dwell: SEARCH_DWELL,
+        Self { first: SEARCH_STEP as u32, step: SEARCH_STEP, n_steps: SEARCH_N, dwell: SEARCH_DWELL,
                period: 16368, min_ratio: SEARCH_MIN_RATIO, k: 0, slewed_at: 0, last: None, n: 0, p: 0,
                best: (0, 0), total: 0 }
     }
 
     /// A window search: slew `first` samples to the window's start, then steps across
     /// +-`win` chips (GPS: half-chip steps; Galileo: 1/8-chip steps).
-    fn window(first: u16, gal: bool, win: f64, min_ratio: f64) -> Self {
-        let (step, dwell, period) = if gal { (GAL_STEP, GAL_DWELL, GAL_PERIOD_SAMPLES) }
+    fn window(first: u32, gal: bool, bds: bool, win: f64, min_ratio: f64) -> Self {
+        let (step, dwell, period) = if bds { (GAL_STEP, GAL_DWELL, BDS_PERIOD_SAMPLES) }
+                                    else if gal { (GAL_STEP, GAL_DWELL, GAL_PERIOD_SAMPLES) }
                                     else { (SEARCH_STEP, 3, 16368) };
         let n_steps = (2.0 * win * 16.0 / step as f64) as u16;
         Self { first, step, n_steps, dwell, period, min_ratio, ..Self::new() }
@@ -141,7 +157,7 @@ impl Search {
 
     /// Feed the channel's latest results. Returns Some((samples, done)) when the caller must
     /// slew the code by `samples` (and, unless done, set `slewed_at` from the dump count).
-    fn step(&mut self, c: &Correlators) -> Option<(u16, bool)> {
+    fn step(&mut self, c: &Correlators) -> Option<(u32, bool)> {
         if self.k == 0 {
             self.k = 1;
             return Some((self.first, false));
@@ -161,10 +177,10 @@ impl Search {
             // GPS full circle that's just best x step)
             let back = (self.n_steps - self.best.0) as u32 * self.step as u32;
             let d = (self.period - back % self.period) % self.period;
-            return Some((d as u16, true));
+            return Some((d, true));
         }
         self.k += 1;
-        Some((self.step, false))
+        Some((self.step as u32, false))
     }
 
     /// (best step, peak power, mean power)
@@ -177,7 +193,8 @@ impl Search {
 struct Chan {
     prn: u8,
     doppler: f64,
-    gal: bool,                   // Galileo E1 channel (else GPS)
+    gal: bool,                   // Galileo E1 channel
+    bds: bool,                   // BeiDou B1C channel (neither: GPS)
     gref: bool,                  // the Galileo reference channel (a clock, tracks nothing)
     galign: Option<Align>,       // channel being lined up (Galileo capture or aiding)
     trk: Option<Tracker>,
@@ -191,6 +208,7 @@ struct Chan {
     dop_sum: f64,
     dop_n: u32,
     cn0_n: u32,
+    carr: Option<CarrAcc>,       // carrier-phase count (RTK)
     low: u8,                     // consecutive low-C/N0 seconds
     fl_try: u8,                  // false-lock recovery attempts (0 = none)
     fl_f0: f64,                  // the falsely locked frequency
@@ -202,9 +220,9 @@ struct Chan {
 impl Chan {
     fn new() -> Self {
         Self {
-            prn: 0, doppler: 0.0, gal: false, gref: false, galign: None, trk: None, search: None, last_dump: None,
+            prn: 0, doppler: 0.0, gal: false, bds: false, gref: false, galign: None, trk: None, search: None, last_dump: None,
             front: Front::new(), gcheck: nav::galileo::LockCheck::new(), gen: 0, nav_on: false, dop_sum: 0.0, dop_n: 0, cn0_n: 0,
-            low: 0, fl_try: 0, fl_f0: 0.0, stream: heapless::Vec::new(), tick: 0,
+            carr: None, low: 0, fl_try: 0, fl_f0: 0.0, stream: heapless::Vec::new(), tick: 0,
         }
     }
     fn idle(&self) -> bool {
@@ -226,7 +244,7 @@ impl Chan {
         self.nav_on = false;
     }
     fn start_tracking(&mut self, doppler: f64, pll: bool, csign: f64) {
-        let mut t = if self.gal { Tracker::new_gal(doppler) } else { Tracker::new(doppler, pll) };
+        let mut t = if self.bds { Tracker::new_bds(doppler) } else if self.gal { Tracker::new_gal(doppler) } else { Tracker::new(doppler, pll) };
         t.csign = csign;
         self.trk = Some(t);
         self.search = None;
@@ -246,13 +264,27 @@ enum Src {
     Pred { pos_chips: f64, tick_id: u32 },
 }
 
+/// A channel's carrier phase, counted tick to tick from the FPGA's latch (RTK). Restarts
+/// whenever the PLL isn't locked, the channel restarts, or a tick's count doesn't match
+/// the loop's frequency (a slip, or a missed reading too long to bridge).
+#[derive(Clone, Copy)]
+struct CarrAcc {
+    gen: u32,
+    tick_id: u32,
+    cyc: u32,                    // latched whole cycles (24 bits)
+    frac: u16,
+    acc: f64,                    // Doppler cycles since the start
+    ticks: u32,
+}
+
 /// Lining a channel up with its satellite's code (see `align`).
 struct Align {
     gal: bool,
+    bds: bool,
     prn: u8,
     doppler: f64,
     src: Src,
-    load_word: u16,              // next Galileo code-memory word to write (512 = done)
+    load_word: u16,              // next code-memory word to write (Galileo 512 / BeiDou 1279 = done)
     released_tick: Option<u32>,  // latch tick id known when the channel was released
 }
 
@@ -281,7 +313,7 @@ struct Latch {
 enum Cap {
     Idle,
     Started(Instant, u32),
-    Reading { buf: &'static mut [u8; CAPTURE_BYTES], off: usize, gal: u32 },
+    Reading { buf: &'static mut [u8; CAPTURE_BYTES], off: usize, gal: u32, stamp: Option<(u32, u32)> },
     Waiting(Instant),
 }
 
@@ -296,6 +328,10 @@ struct Auto {
     force: u64,                  // bit p: PRN p was offered with "cand ... force"
     gcands: heapless::Vec<GalCandidate, 16>,
     gal_retry: [Option<Instant>; 37],
+    bds_retry: [Option<Instant>; 64],
+    /// Captures time-stamped on the latch grid: (id, tick id, samples after it) - BeiDou
+    caps: heapless::Vec<(u32, u32, u32), 4>,
+    last_tick_byte: Option<u8>,
     preds: heapless::Vec<nav::receiver::Pred, 24>,
     gref: Option<GalRef>,
     next_id: u32,
@@ -305,7 +341,8 @@ struct Auto {
 impl Auto {
     fn new(on: bool) -> Self {
         Self { on, cands: Candidates::new(), cands_at: None, cap: Cap::Idle, last_acq: None, retry_after: [None; 33], force: 0,
-               gcands: heapless::Vec::new(), gal_retry: [None; 37], preds: heapless::Vec::new(), gref: None,
+               gcands: heapless::Vec::new(), gal_retry: [None; 37], bds_retry: [None; 64], caps: heapless::Vec::new(), last_tick_byte: None,
+               preds: heapless::Vec::new(), gref: None,
                next_id: 1, latch: None }
     }
     fn capturing(&self) -> bool { matches!(self.cap, Cap::Started(..) | Cap::Reading { .. }) }
@@ -323,7 +360,10 @@ struct Timing {
 }
 
 fn in_use(chans: &[Chan; NCH], prn: u8, gal: bool) -> bool {
-    chans.iter().any(|c| c.prn == prn && c.gal == gal && !c.idle())
+    chans.iter().any(|c| c.prn == prn && c.gal == gal && !c.bds && !c.idle())
+}
+fn in_use_bds(chans: &[Chan; NCH], prn: u8) -> bool {
+    chans.iter().any(|c| c.prn == prn && c.bds && !c.idle())
 }
 
 #[embassy_executor::task]
@@ -389,7 +429,10 @@ pub async fn run(fpga: SendFpga, banner: Banner) -> ! {
                         if fpga.read_meas(&mut m).await.is_ok() && last_tick != Some(m[0]) {
                             if let Some(l) = last_tick { tick_id = tick_id.wrapping_add(m[0].wrapping_sub(l) as u32); }
                             last_tick = Some(m[0]);
-                            meas_tick(&m, &mut chans, &mut auto, tick_id);
+                            let mut cb = [0u8; CARR_BYTES];
+                            // same tick? (the latch could move between the two reads)
+                            let carr = (fpga.read_carr(&mut cb).await.is_ok() && cb[0] == m[0]).then_some(&cb);
+                            meas_tick(&m, carr, &mut chans, &mut auto, tick_id);
                         }
                     }
                 } else if !auto.on {
@@ -452,6 +495,10 @@ async fn command(cmd: Cmd, fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut 
                 _ => { let _ = write!(l, "gcand: no Galileo reference running\r\n"); }
             }
             usb::send_wait(&l).await;
+        }
+        Cmd::Bds { on } => {
+            BDS_ENABLE.store(on, core::sync::atomic::Ordering::Relaxed);
+            let _ = on;
         }
         Cmd::Gal { on } => {
             GAL_ENABLE.store(on, core::sync::atomic::Ordering::Relaxed);
@@ -559,15 +606,17 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
             if ratio >= s_min || (!c.gal && auto.force & (1 << c.prn) != 0) {
                 c.start_tracking(c.doppler, true, csign);
                 c.last_dump = Some(cor.dumps);   // start from the next (post-slew) dump
+            } else if c.bds {
+                auto.bds_retry[c.prn as usize] = Some(Instant::now() + RETRY_AFTER);
             } else if c.gal {
                 auto.gal_retry[c.prn as usize] = Some(Instant::now() + RETRY_AFTER);
             } else {
                 auto.retry_after[c.prn as usize] = Some(Instant::now() + RETRY_AFTER);
             }
-            if c.gal || s_min == AID_MIN_RATIO {
-                // $PGNSS,GSRCH (Galileo) / $PGNSS,ASRCH (GPS, aided): <prn>,<ratio>,<TRK|FAIL>
+            if c.gal || c.bds || s_min == AID_MIN_RATIO {
+                // $PGNSS,GSRCH (Galileo) / BSRCH (BeiDou) / ASRCH (GPS, aided): <prn>,<ratio>,<TRK|FAIL>
                 usb::send(&nav::nmea::sentence(format_args!("PGNSS,{},{},{:.1},{}",
-                    if c.gal { "GSRCH" } else { "ASRCH" }, c.prn, ratio,
+                    if c.bds { "BSRCH" } else if c.gal { "GSRCH" } else { "ASRCH" }, c.prn, ratio,
                     if c.trk.is_some() { "TRK" } else { "FAIL" })));
             }
         } else {
@@ -597,7 +646,7 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
         let mut lost = false;
         if trk.in_pll() {
             if !c.nav_on {
-                c.front = if c.gal { Front::new_gal() } else { Front::new() };
+                c.front = if c.bds { Front::new_bds() } else if c.gal { Front::new_gal() } else { Front::new() };
                 c.gcheck = nav::galileo::LockCheck::new();
                 c.gen = c.gen.wrapping_add(1);
                 c.nav_on = true;
@@ -605,10 +654,14 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
                 c.low = 0;
                 c.dop_sum = 0.0;
                 c.dop_n = 0;
-                let _ = NAV_MSG.try_send(NavMsg::Start { ch: i as u8, prn: c.prn, gen: c.gen, gal: c.gal });
+                let _ = NAV_MSG.try_send(NavMsg::Start { ch: i as u8, prn: c.prn, gen: c.gen, gal: c.gal, bds: c.bds });
             }
             let o = c.front.push(cor.dumps, cor.ip, cor.qp);
-            if c.gal {
+            if c.bds {
+                // one B-CNAV1 symbol per 10 ms dump: the data component sits in quadrature
+                // with the pilot the PLL locks to, so it is the data prompt's Q
+                let _ = NAV_MSG.try_send(NavMsg::BSym { ch: i as u8, gen: c.gen, k: c.front.k(), soft: cor.qpd });
+            } else if c.gal {
                 // one I/NAV symbol per 4 ms dump: the data prompt, in the PLL's frame
                 let _ = NAV_MSG.try_send(NavMsg::Sym { ch: i as u8, gen: c.gen, k: c.front.k(), soft: cor.ipd });
             } else if let Some(b) = o.bit {
@@ -624,12 +677,12 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
                     Some(nav::galileo::Lock::Good) => c.fl_try = 0,
                     _ => {}
                 }
-            } else {
+            } else if !c.bds {
                 false_lock = o.false_lock && c.front.cn0 >= FL_MIN_CN0;
             }
             c.cn0_n += 1;
-            if c.cn0_n % if c.gal { GAL_LOST_WINDOW } else { 1000 } == 0 {
-                let weak = !(c.front.cn0 >= if c.gal { LOST_CN0_GAL } else { LOST_CN0 });
+            if c.cn0_n % if c.bds { BDS_LOST_WINDOW } else if c.gal { GAL_LOST_WINDOW } else { 1000 } == 0 {
+                let weak = !(c.front.cn0 >= if c.gal || c.bds { LOST_CN0_GAL } else { LOST_CN0 });
                 c.low = if weak { c.low + 1 } else { 0 };
                 if c.fl_try > 0 {
                     if weak { false_lock = true; }                     // that guess lost the signal
@@ -665,7 +718,8 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
             c.nav_on = false;
         }
         if lost {
-            if c.gal { auto.gal_retry[c.prn as usize] = Some(Instant::now() + RETRY_AFTER); }
+            if c.bds { auto.bds_retry[c.prn as usize] = Some(Instant::now() + RETRY_AFTER); }
+            else if c.gal { auto.gal_retry[c.prn as usize] = Some(Instant::now() + RETRY_AFTER); }
             else { auto.retry_after[c.prn as usize] = Some(Instant::now() + RETRY_AFTER); }
             c.stop(i);
             continue;
@@ -712,7 +766,7 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
 }
 
 /// A new measurement-latch tick: to the nav task (and as a "meas:" line in manual mode).
-fn meas_tick(m: &[u8; MEAS_BYTES], chans: &mut [Chan; NCH], auto: &mut Auto, tick_id: u32) {
+fn meas_tick(m: &[u8; MEAS_BYTES], cb: Option<&[u8; CARR_BYTES]>, chans: &mut [Chan; NCH], auto: &mut Auto, tick_id: u32) {
     if !auto.on { send_meas_line(m); }
     let mut pos = [0f64; NCH];
     for (i, p) in pos.iter_mut().enumerate() {
@@ -720,10 +774,12 @@ fn meas_tick(m: &[u8; MEAS_BYTES], chans: &mut [Chan; NCH], auto: &mut Auto, tic
         *p = u16::from_le_bytes([b[0], b[1]]) as f64 + u16::from_le_bytes([b[2], b[3]]) as f64 / 65536.0;
     }
     auto.latch = Some(Latch { tick_id, pos, at: Instant::now() });
+    auto.last_tick_byte = Some(m[0]);
     let mut ep = MeasEpoch { ch: [None; NCH], tick_id };
     for (i, c) in chans.iter_mut().enumerate() {
         if !c.nav_on { continue; }
         let b = &m[1 + 5 * i..6 + 5 * i];
+        let (carr, carr_ticks) = carrier_tick(c, cb.map(|cb| &cb[1 + 5 * i..6 + 5 * i]), tick_id);
         if let Some(k) = c.front.tick_k(b[4]) {
             ep.ch[i] = Some(MeasCh {
                 gen: c.gen, k,
@@ -731,12 +787,38 @@ fn meas_tick(m: &[u8; MEAS_BYTES], chans: &mut [Chan; NCH], auto: &mut Auto, tic
                 phase: u16::from_le_bytes([b[2], b[3]]),
                 doppler: if c.dop_n > 0 { c.dop_sum / c.dop_n as f64 } else { f64::NAN },
                 cn0: c.front.cn0,
+                carr, carr_ticks,
             });
         }
         c.dop_sum = 0.0;
         c.dop_n = 0;
     }
     let _ = MEAS.try_send(ep);
+}
+
+/// Carry channel `c`'s carrier count on by one latch reading (`b`: cycles u24 LE, fraction
+/// u16 LE). Returns (Doppler cycles since the count started, ticks it has run), or NaN.
+fn carrier_tick(c: &mut Chan, b: Option<&[u8]>, tick_id: u32) -> (f64, u32) {
+    let locked = c.trk.as_ref().filter(|t| t.in_pll() && t.lock > CARR_LOCK_MIN);
+    let (Some(t), Some(b)) = (locked, b) else { c.carr = None; return (f64::NAN, 0) };
+    let cyc = u32::from_le_bytes([b[0], b[1], b[2], 0]);
+    let frac = u16::from_le_bytes([b[3], b[4]]);
+    let start = CarrAcc { gen: c.gen, tick_id, cyc, frac, acc: 0.0, ticks: 0 };
+    let next = match c.carr.filter(|a| a.gen == c.gen) {
+        Some(a) => {
+            let n = tick_id.wrapping_sub(a.tick_id);
+            // 2^24 cycles = 41 ticks of IF: bridge a missed reading or two, no more
+            if n == 0 || n > 20 { start } else {
+                let d = (cyc.wrapping_sub(a.cyc) & 0xFF_FFFF) as f64
+                      + (frac as f64 - a.frac as f64) / 65536.0 - IF_CYCLES_PER_TICK * n as f64;
+                if libm::fabs(d - t.doppler * 0.1 * n as f64) > CARR_MAX_ERR_CYC * n as f64 { start }
+                else { CarrAcc { tick_id, cyc, frac, acc: a.acc + d, ticks: a.ticks + n, ..a } }
+            }
+        }
+        None => start,
+    };
+    c.carr = Some(next);
+    (next.acc, next.ticks)
 }
 
 /// The channel manager (auto mode), run after every pass / idle wake-up.
@@ -750,6 +832,7 @@ fn meas_tick(m: &[u8; MEAS_BYTES], chans: &mut [Chan; NCH], auto: &mut Auto, tic
 async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy: bool) {
     let now = Instant::now();
     let gal_on = GAL_ENABLE.load(core::sync::atomic::Ordering::Relaxed);
+    let bds_on = BDS_ENABLE.load(core::sync::atomic::Ordering::Relaxed);
 
     // satellites from the running acquisition, kept strongest first
     while let Ok(cd) = ACQ_FOUND.try_receive() {
@@ -763,8 +846,23 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
         let at = auto.gcands.iter().position(|c| c.ratio < gc.ratio).unwrap_or(auto.gcands.len());
         let _ = auto.gcands.insert(at, gc);
     }
+    // BeiDou satellites found in a capture: placed on the latch grid by the capture's time
+    // stamp, they line up exactly like an aiding prediction. At the capture start the
+    // signal's code was at chip -code_phase; at the tick before it, rate x (samples / fs)
+    // chips earlier.
+    while let Ok(b) = BDS_FOUND.try_receive() {
+        let Some(&(_, tick, div)) = auto.caps.iter().find(|c| c.0 == b.capture) else { continue };
+        if in_use_bds(chans, b.prn) { continue; }
+        let rate = CHIPS_PER_S * (1.0 + b.doppler as f64 / L1_HZ);
+        let x = -(b.code_phase as f64) - rate * div as f64 / 16.368e6;
+        let pos_chips = x - libm::floor(x / 10230.0) * 10230.0;
+        let p = nav::receiver::Pred { bds: true, gal: false, prn: b.prn, doppler: b.doppler as f64, pos_chips,
+                                      tick_id: tick, el_deg: -1.0 };
+        if let Some(q) = auto.preds.iter_mut().find(|q| q.bds && q.prn == b.prn) { *q = p; }
+        else { let _ = auto.preds.push(p); }
+    }
     while let Ok(p) = PRED.try_receive() {
-        if let Some(q) = auto.preds.iter_mut().find(|q| q.gal == p.gal && q.prn == p.prn) { *q = p; }
+        if let Some(q) = auto.preds.iter_mut().find(|q| q.gal == p.gal && q.bds == p.bds && q.prn == p.prn) { *q = p; }
         else { let _ = auto.preds.push(p); }
     }
     if let Some(l) = auto.latch {
@@ -788,10 +886,13 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
         for i in 0..NCH {
             if !chans[i].idle() { continue; }
             let pick = auto.preds.iter().enumerate()
-                .filter(|(_, p)| !in_use(chans, p.prn, p.gal)
-                    && (p.gal || auto.retry_after[p.prn as usize].is_none_or(|t| now >= t))
-                    && (!p.gal || auto.gal_retry.get(p.prn as usize).is_some_and(|t| t.is_none_or(|t| now >= t)))
-                    && (!p.gal || gal_on))
+                .filter(|(_, p)| if p.bds { !in_use_bds(chans, p.prn) } else { !in_use(chans, p.prn, p.gal) })
+                .filter(|(_, p)| {
+                    let retry = if p.bds { auto.bds_retry.get(p.prn as usize).copied().flatten() }
+                                else if p.gal { auto.gal_retry.get(p.prn as usize).copied().flatten() }
+                                else { auto.retry_after.get(p.prn as usize).copied().flatten() };
+                    retry.is_none_or(|t| now >= t) && (!p.gal || gal_on) && (!p.bds || bds_on)
+                })
                 .max_by(|a, b| a.1.el_deg.partial_cmp(&b.1.el_deg).unwrap_or(core::cmp::Ordering::Equal))
                 .map(|(j, _)| j);
             let Some(j) = pick else { break };
@@ -800,14 +901,16 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
             c.prn = p.prn;
             c.doppler = p.doppler;
             c.gal = p.gal;
+            c.bds = p.bds;
+            let mem = p.gal || p.bds;
             let _ = fpga.select(i as u8).await;
-            // Galileo: held in reset while its codes load; GPS: released at once
-            let _ = fpga.set_channel(p.prn, p.doppler, p.gal, p.gal).await;
+            // Galileo / BeiDou: held in reset while the codes load; GPS: released at once
+            let _ = fpga.set_channel_b(p.prn, p.doppler, mem, p.gal, p.bds).await;
             c.galign = Some(Align {
-                gal: p.gal, prn: p.prn, doppler: p.doppler,
+                gal: p.gal, bds: p.bds, prn: p.prn, doppler: p.doppler,
                 src: Src::Pred { pos_chips: p.pos_chips, tick_id: p.tick_id },
-                load_word: if p.gal { 0 } else { 512 },
-                released_tick: if p.gal { None } else { auto.latch.map(|l| l.tick_id) },
+                load_word: if mem { 0 } else { BDS_WORDS },
+                released_tick: if mem { None } else { auto.latch.map(|l| l.tick_id) },
             });
         }
     }
@@ -825,6 +928,7 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
         c.prn = cd.prn;
         c.doppler = cd.doppler as f64;
         c.gal = false;
+        c.bds = false;
         let _ = fpga.select(i as u8).await;
         let _ = fpga.set_channel(cd.prn, c.doppler, false, false).await;
         c.search = Some(Search::new());
@@ -844,9 +948,10 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
             c.prn = g.prn;
             c.doppler = g.doppler as f64;
             c.gal = true;
+            c.bds = false;
             let _ = fpga.select(i as u8).await;
             let _ = fpga.set_channel(g.prn, c.doppler, true, true).await;   // held in reset to load
-            c.galign = Some(Align { gal: true, prn: g.prn, doppler: g.doppler as f64,
+            c.galign = Some(Align { gal: true, bds: false, prn: g.prn, doppler: g.doppler as f64,
                                     src: Src::Capture { code_phase: g.code_phase }, load_word: 0, released_tick: None });
         }
     }
@@ -906,7 +1011,13 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                 Ok(false) => {
                     // (None: nav still holds the previous capture; try again next time)
                     if let Some(buf) = CAPTURE.begin_fill() {
-                        next = Some(Cap::Reading { buf, off: 0, gal: *gal });
+                        // where the capture started on the latch grid (BeiDou lines up by it)
+                        let stamp = match (fpga.read_captime().await, auto.latch, auto.last_tick_byte) {
+                            (Ok((tick, div)), Some(l), Some(lb)) =>
+                                Some((l.tick_id.wrapping_add((tick.wrapping_sub(lb) as i8) as i32 as u32), div)),
+                            _ => None,
+                        };
+                        next = Some(Cap::Reading { buf, off: 0, gal: *gal, stamp });
                     }
                 }
                 _ if now - *t0 > Duration::from_millis(200) => {
@@ -922,21 +1033,33 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                 _ => {}
             }
         }
-        Cap::Reading { buf, off, gal } => {
+        Cap::Reading { buf, off, gal, stamp } => {
             let n = if busy { CAP_CHUNK_BUSY } else { CAP_CHUNK_IDLE };
             let end = (*off + n).min(CAPTURE_BYTES);
             if fpga.capture_read(&mut buf[*off..end]).await.is_ok() {
                 *off = end;
             }
             if *off == CAPTURE_BYTES {
-                let (mut exclude, mut gal_exclude) = (0u32, 0u64);
+                let (mut exclude, mut gal_exclude, mut bds_exclude) = (0u32, 0u64, 0u64);
                 for c in chans.iter().filter(|c| !c.idle() && !c.gref) {
-                    if c.gal { gal_exclude |= 1 << c.prn; }
+                    if c.bds { bds_exclude |= 1 << c.prn; }
+                    else if c.gal { gal_exclude |= 1 << c.prn; }
                     else if (1..=32).contains(&c.prn) { exclude |= 1 << (c.prn - 1); }
                 }
                 // a reference started with this capture (and still running): search Galileo too
                 let gal_id = if auto.gref.is_some_and(|r| r.id == *gal && !r.done) { *gal } else { 0 };
-                CAPTURE.finish_fill(exclude, gal_exclude, gal_id);
+                // time-stamped: search BeiDou too
+                let bds_id = match (*stamp, BDS_ENABLE.load(core::sync::atomic::Ordering::Relaxed)) {
+                    (Some((tick, div)), true) => {
+                        let id = auto.next_id;
+                        auto.next_id = auto.next_id.wrapping_add(1).max(1);
+                        if auto.caps.is_full() { auto.caps.remove(0); }
+                        let _ = auto.caps.push((id, tick, div));
+                        id
+                    }
+                    _ => 0,
+                };
+                CAPTURE.finish_fill(exclude, gal_exclude, gal_id, bds_exclude, bds_id);
                 next = Some(Cap::Waiting(now));
             }
         }
@@ -975,17 +1098,28 @@ async fn align(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, i: usi
         }
         return;
     }
+    if a.bds && a.load_word < BDS_WORDS {
+        // BeiDou: the image is built chunk by chunk from the Weil codes
+        let chunk = Fpga::CODE_CHUNK.min(2 * (BDS_WORDS - a.load_word) as usize);
+        let mut b = [0u8; Fpga::CODE_CHUNK];
+        nav::bds::image_bytes(a.prn, a.load_word as usize, &mut b[..chunk]);
+        let _ = fpga.select(i as u8).await;
+        if fpga.load_code(a.load_word, &b[..chunk]).await.is_ok() {
+            a.load_word += (chunk / 2) as u16;
+        }
+        return;
+    }
     let Some(latch) = auto.latch else { return };
     let Some(rel) = a.released_tick else {
         let _ = fpga.select(i as u8).await;
-        if fpga.set_channel(a.prn, a.doppler, false, a.gal).await.is_ok() {
+        if fpga.set_channel_b(a.prn, a.doppler, false, a.gal, a.bds).await.is_ok() {
             a.released_tick = Some(latch.tick_id);
         }
         return;
     };
     // a tick at least two on from the one known at release was latched after it
     if latch.tick_id.wrapping_sub(rel) < 2 { return; }
-    let (m, lag) = if a.gal { (4092.0, 0.125) } else { (1023.0, 0.5) };
+    let (m, lag) = if a.bds { (10230.0, 0.125) } else if a.gal { (4092.0, 0.125) } else { (1023.0, 0.5) };
     let wrap = |x: f64| x - libm::floor(x / m) * m;
     let rate = CHIPS_PER_S * (1.0 + a.doppler / L1_HZ);       // the signal's chips per second
     let (s_now, win, min_ratio) = match a.src {
@@ -998,16 +1132,17 @@ async fn align(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, i: usi
         }
         Src::Pred { pos_chips, tick_id } => {
             let dt = latch.tick_id.wrapping_sub(tick_id) as f64 * 0.1;
-            (pos_chips + rate * dt, if a.gal { AID_WIN_GAL } else { AID_WIN_GPS }, AID_MIN_RATIO)
+            (pos_chips + rate * dt, if a.gal || a.bds { AID_WIN_GAL } else { AID_WIN_GPS },
+             if a.bds { BDS_MIN_RATIO } else { AID_MIN_RATIO })
         }
     };
     let early_want = s_now + lag;
     let delay = wrap(latch.pos[i] - early_want - win);
-    let period = if a.gal { GAL_PERIOD_SAMPLES } else { 16368 };
-    let first = (libm::round(delay * 16.0) as u32 % period) as u16;
-    let gal = a.gal;
+    let period = if a.bds { BDS_PERIOD_SAMPLES } else if a.gal { GAL_PERIOD_SAMPLES } else { 16368 };
+    let first = libm::round(delay * 16.0) as u32 % period;
+    let (gal, bds) = (a.gal, a.bds);
     c.galign = None;
-    c.search = Some(Search::window(first, gal, win, min_ratio));
+    c.search = Some(Search::window(first, gal, bds, win, min_ratio));
 }
 
 async fn dump_capture(fpga: &mut Fpga) {

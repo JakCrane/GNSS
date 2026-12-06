@@ -10,6 +10,8 @@
 //!     from the MCU's flash at power-up and re-saved every 30 s when something changed
 //!   - aiding: after fixes, every visible satellite not tracked yet (GPS or Galileo, with
 //!     an ephemeris) is predicted - Doppler and code position - for the tracking task
+//!   - RTK raw data: at the tick nearest each whole GPS second, every tracked satellite's
+//!     pseudorange, carrier phase, Doppler, C/N0 and lock time ($PGNSS,RAW / RAWS)
 //!   - every 10th latch tick (1 Hz): a fix (GPS + Galileo), then the NMEA set
 //!     ($GxGGA, $GPGSA [+$GAGSA], $GPGSV [+$GAGSV], $GxRMC, $PGNSS status) and every 10 s
 //!     a $PGNSS,GAL line on Galileo decoding progress
@@ -20,6 +22,8 @@ use embassy_time::{Duration, Instant, Timer};
 use nav::acq::{self, AcqBuffers, AcqResult, PrnSearch, CAPTURE_BYTES};
 use nav::fft::{Fft, Fft8k};
 use nav::galacq::{self, GalBuffers, GalSearch};
+use nav::bdsacq::{self, BdsBuffers, BdsSearch, BdsWork, Fft16k};
+use nav::bcnav::LdpcWork;
 use nav::receiver::{GalStatus, Receiver, GAL_MAX_PRN};
 use nav::store::{self, Saved};
 use embassy_stm32::flash::{Blocking, Flash};
@@ -105,7 +109,18 @@ impl Store {
 union AcqMem {
     gps: ManuallyDrop<AcqBuffers>,
     gal: ManuallyDrop<GalBuffers>,
+    bds: ManuallyDrop<BdsBuffers>,
 }
+const _: () = assert!(core::mem::size_of::<BdsBuffers>() <= core::mem::size_of::<GalBuffers>());
+
+/// BeiDou memory outside the AXI RAM (which the rest fills): the B1C search's work row +
+/// accumulator and the 16k FFT's twiddles in the D2 SRAM (SRAM1-3, 288 KB from
+/// 0x3000_0000, CPU use only here), and the B-CNAV1 LDPC decoder's workspace in the DTCM
+/// (128 KB from 0x2000_0000). Neither region is used by anything else in this firmware.
+const D2_SRAM: usize = 0x3000_0000;
+const DTCM: usize = 0x2000_0000;
+const _: () = assert!(core::mem::size_of::<BdsWork>() + core::mem::size_of::<Fft16k>() <= 288 * 1024);
+const _: () = assert!(core::mem::size_of::<LdpcWork>() <= 128 * 1024);
 // (the union is the size of the larger of the two)
 
 static mut ACQ_MEM: AcqMem = AcqMem { gps: ManuallyDrop::new(AcqBuffers::new()) };
@@ -115,6 +130,7 @@ static mut FFT8K: Fft8k = Fft8k::empty();
 enum Stage {
     Gps { prepared: usize, prn: u8, search: Option<PrnSearch> },
     Gal { prepared: usize, prn: u8, search: Option<GalSearch> },
+    Bds { prepared: usize, prn: u8, search: Option<BdsSearch> },
     Done,
 }
 
@@ -123,18 +139,30 @@ struct AcqJob {
     exclude: u32,
     gal_exclude: u64,
     gal_id: u32,
+    bds_exclude: u64,
+    bds_id: u32,
     mean: f32,
     stage: Stage,
     found: Candidates,
     gal_found: u32,
+    bds_found: u32,
 }
 
 /// What a slice of work finished.
-enum Done { Nothing, Gps, Gal, All }
+enum Done { Nothing, Gps, Gal, Bds, All }
+
+struct BdsMem { wk: &'static mut BdsWork, fft: &'static Fft16k }
 
 impl AcqJob {
     /// One slice of work (a few ms).
-    fn step(&mut self, mem: &mut AcqMem, fft: &Fft, fft8k: &Fft8k) -> Done {
+    /// After GPS / Galileo: BeiDou, if this capture is time-stamped and BeiDou is on.
+    fn next_after_gal(&self) -> Stage {
+        if self.bds_id != 0 && BDS_ENABLE.load(core::sync::atomic::Ordering::Relaxed) {
+            Stage::Bds { prepared: 0, prn: nav::bds::MIN_PRN, search: None }
+        } else { Stage::Done }
+    }
+
+    fn step(&mut self, mem: &mut AcqMem, fft: &Fft, fft8k: &Fft8k, bm: &mut BdsMem) -> Done {
         match &mut self.stage {
             Stage::Gps { prepared, prn, search } => {
                 let buf = unsafe { &mut mem.gps };
@@ -149,7 +177,7 @@ impl AcqJob {
                     if *prn > 32 {
                         self.stage = if self.gal_id != 0 && GAL_ENABLE.load(core::sync::atomic::Ordering::Relaxed) {
                             Stage::Gal { prepared: 0, prn: 1, search: None }
-                        } else { Stage::Done };
+                        } else { self.next_after_gal() };
                         return Done::Gps;
                     }
                     *search = Some(PrnSearch::new(buf, fft, *prn));
@@ -172,7 +200,7 @@ impl AcqJob {
                 if search.is_none() {
                     while *prn as usize <= GAL_MAX_PRN && self.gal_exclude & (1 << *prn) != 0 { *prn += 1; }
                     if *prn as usize > GAL_MAX_PRN {
-                        self.stage = Stage::Done;
+                        self.stage = self.next_after_gal();
                         return Done::Gal;
                     }
                     *search = Some(GalSearch::new(buf, fft8k, *prn));
@@ -188,6 +216,36 @@ impl AcqJob {
                             prn: r.prn, doppler, code_phase: r.code_phase, ratio: r.ratio, capture: self.gal_id,
                         });
                         self.gal_found += 1;
+                    }
+                }
+                Done::Nothing
+            }
+            Stage::Bds { prepared, prn, search } => {
+                let buf = unsafe { &mut mem.bds };
+                if *prepared < bdsacq::NB {
+                    bdsacq::prepare_block(buf, bm.wk, bm.fft, self.cap, self.mean, *prepared);
+                    *prepared += 1;
+                    return Done::Nothing;
+                }
+                if search.is_none() {
+                    while *prn <= 46 && self.bds_exclude & (1 << *prn) != 0 { *prn += 1; }
+                    if *prn > 46 {                     // BeiDou-3 MEO / IGSO: C19..C46
+                        self.stage = Stage::Done;
+                        return Done::Bds;
+                    }
+                    *search = Some(BdsSearch::new(buf, bm.wk, bm.fft, *prn));
+                    return Done::Nothing;
+                }
+                if let Some(r) = search.as_mut().unwrap().step(buf, bm.wk, bm.fft) {
+                    *search = None;
+                    *prn += 1;
+                    if r.ratio > bdsacq::THRESHOLD {
+                        let refined = bdsacq::refine_doppler(self.cap, self.mean, &r);
+                        let doppler = if (refined - r.doppler).abs() <= 70.0 { refined } else { r.doppler };
+                        let _ = BDS_FOUND.try_send(BdsCandidate {
+                            prn: r.prn, doppler, code_phase: r.code_phase, ratio: r.ratio, capture: self.bds_id,
+                        });
+                        self.bds_found += 1;
                     }
                 }
                 Done::Nothing
@@ -230,6 +288,17 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
     let mut last_save = Instant::now();
     let mut fixes_since_pred: u32 = 0;
     let mut hot_reported = false;
+    let mut raw: heapless::Vec<nav::receiver::RawObs, { nav::consts::NCH }> = heapless::Vec::new();
+    // BeiDou memory (see D2_SRAM): switch the D2 SRAMs' clocks on, then lay the buffers out
+    embassy_stm32::pac::RCC.ahb2enr().modify(|w| { w.set_sram1en(true); w.set_sram2en(true); w.set_sram3en(true); });
+    cortex_m::asm::dsb();
+    let mut bm = unsafe {
+        let wk = &mut *(D2_SRAM as *mut BdsWork);
+        let fft = &mut *((D2_SRAM + core::mem::size_of::<BdsWork>()) as *mut Fft16k);
+        fft.init();
+        BdsMem { wk, fft: &*fft }
+    };
+    let ldpc: &'static mut LdpcWork = unsafe { &mut *(DTCM as *mut LdpcWork) };
     let mut job: Option<AcqJob> = None;
     let mut epochs: u32 = 0;
     let mut last_out = Instant::now();
@@ -241,10 +310,11 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
         // everything the tracking task sent
         while let Ok(m) = NAV_MSG.try_receive() {
             match m {
-                NavMsg::Start { ch, prn, gen, gal } => rx.start_channel(ch as usize, prn, gen, gal),
+                NavMsg::Start { ch, prn, gen, gal, bds } => rx.start_channel(ch as usize, prn, gen, gal, bds),
                 NavMsg::Stop { ch } => rx.stop_channel(ch as usize),
                 NavMsg::Bit { ch, gen, k, soft } => rx.on_bit(ch as usize, gen, k, soft),
                 NavMsg::Sym { ch, gen, k, soft } => rx.on_symbol(ch as usize, gen, k, soft),
+                NavMsg::BSym { ch, gen, k, soft } => rx.on_bsym(ch as usize, gen, k, soft, ldpc),
             }
         }
         while let Ok(ep) = MEAS.try_receive() {
@@ -252,8 +322,17 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
                 if let Some(mc) = mc { rx.set_cn0(i, mc.cn0); }
             }
             epochs += 1;
+            // RTK raw data, once a GPS second (at the tick nearest it)
+            if let Some((week, tow)) = rx.raw_epoch(&ep, &mut raw) {
+                usb::send(&nav::nmea::sentence(format_args!("PGNSS,RAW,{},{:.0},{}", week, tow, raw.len())));
+                for o in raw.iter() {
+                    usb::send(&nav::nmea::sentence(format_args!("PGNSS,RAWS,{}{:02},{:.3},{:.4},{:.3},{:.1},{}",
+                        if o.bds { 'C' } else if o.gal { 'E' } else { 'G' }, o.prn, o.pr_m, o.carr_cyc, o.doppler, o.cn0, o.lock_ticks)));
+                }
+            }
             if epochs % 10 == 0 {
                 rx.use_galileo = GAL_ENABLE.load(core::sync::atomic::Ordering::Relaxed);
+                rx.use_beidou = BDS_ENABLE.load(core::sync::atomic::Ordering::Relaxed);
                 if rx.on_meas(&ep).is_some() {
                     last_fix = Some(Instant::now());
                     fixes_since_pred += 1;
@@ -275,7 +354,7 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
             // $PGNSS,HOT,<GPS ephemerides>,<Galileo ephemerides>,<saved GPS week>,<TOW>,<position 0/1>
             hot_reported = true;
             let (g, e, w, tow, p) = hot.unwrap_or((0, 0, 0, 0.0, false));
-            usb::send(&nav::nmea::sentence(format_args!("PGNSS,HOT,{},{},{},{:.0},{}", g, e, w, tow, p as u8)));
+            usb::send(&nav::nmea::sentence(format_args!("PGNSS,HOT,{},{},{},{:.0},{},{}", g, e, w, tow, p as u8, rx.bds_eph_held())));
         }
         if !usb::connected() { hot_reported = false; }
         // hot-start save: every 30 s, when something changed (an ephemeris, a move > 100 m)
@@ -289,6 +368,7 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
         if last_gal_report.elapsed() >= Duration::from_secs(10) {
             last_gal_report = Instant::now();
             gal_report(&rx);
+            bds_report(&rx);
         }
 
         // acquisition, a slice at a time
@@ -300,17 +380,17 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
             while CAPTURE.take().is_some() { CAPTURE.release(); }   // a capture handed over meanwhile
         }
         if job.is_none() {
-            if let Some((cap, exclude, gal_exclude, gal_id)) = CAPTURE.take() {
+            if let Some((cap, exclude, gal_exclude, gal_id, bds_exclude, bds_id)) = CAPTURE.take() {
                 job = Some(AcqJob {
-                    cap, exclude, gal_exclude, gal_id, mean: 0.0,
+                    cap, exclude, gal_exclude, gal_id, bds_exclude, bds_id, mean: 0.0,
                     stage: Stage::Gps { prepared: 0, prn: 1, search: None },
-                    found: Candidates::new(), gal_found: 0,
+                    found: Candidates::new(), gal_found: 0, bds_found: 0,
                 });
                 acq_t0 = Instant::now();
             }
         }
         if let Some(j) = job.as_mut() {
-            match j.step(mem, fft, fft8k) {
+            match j.step(mem, fft, fft8k, &mut bm) {
                 Done::Nothing => {}
                 Done::Gps => {
                     // $PGNSS,ACQ,<seconds>,<found>,<prn:ratio>...
@@ -332,6 +412,11 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
                         acq_t0.elapsed().as_millis() as f32 / 1000.0, j.gal_found)));
                     GAL_DONE.signal(j.gal_id);
                 }
+                Done::Bds => {
+                    // $PGNSS,BACQ,<seconds since the capture>,<found>
+                    usb::send(&nav::nmea::sentence(format_args!("PGNSS,BACQ,{:.1},{}",
+                        acq_t0.elapsed().as_millis() as f32 / 1000.0, j.bds_found)));
+                }
                 Done::All => {
                     CAPTURE.release();
                     job = None;
@@ -346,11 +431,26 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
 
 /// Aiding: every visible satellite (above 10 deg) with an ephemeris that isn't tracked.
 fn send_predictions(rx: &Receiver, tick_id: u32) {
-    if !GAL_ENABLE.load(core::sync::atomic::Ordering::Relaxed) {
-        rx.predictions(tick_id, 10.0, |p| if !p.gal && !rx.is_tracked(false, p.prn) { let _ = PRED.try_send(p); });
-    } else {
-        rx.predictions(tick_id, 10.0, |p| if !rx.is_tracked(p.gal, p.prn) { let _ = PRED.try_send(p); });
+    let gal_on = GAL_ENABLE.load(core::sync::atomic::Ordering::Relaxed);
+    let bds_on = BDS_ENABLE.load(core::sync::atomic::Ordering::Relaxed);
+    rx.predictions(tick_id, 10.0, |p| {
+        let tracked = if p.bds { rx.is_tracked_bds(p.prn) } else { rx.is_tracked(p.gal, p.prn) };
+        if !tracked && (!p.gal || gal_on) && (!p.bds || bds_on) { let _ = PRED.try_send(p); }
+    });
+}
+
+/// $PGNSS,BDS,<prn>:<C/N0>:<frames ok>/<failed>:<eph 0/1>,...,OFF<m>   every 10 s
+fn bds_report(rx: &Receiver) {
+    let mut l: heapless::String<160> = heapless::String::new();
+    let _ = core::fmt::Write::write_str(&mut l, "PGNSS,BDS");
+    rx.bds_status(|prn, cn0, ok, bad, eph| {
+        let _ = core::fmt::Write::write_fmt(&mut l, format_args!(",{}:{:.0}:{}/{}:{}", prn, cn0, ok, bad, eph as u8));
+    });
+    match rx.bds_offset() {
+        Some(o) => { let _ = core::fmt::Write::write_fmt(&mut l, format_args!(",OFF{:.1}", o)); }
+        None => { let _ = core::fmt::Write::write_str(&mut l, ",OFF"); }
     }
+    usb::send(&nav::nmea::sentence(format_args!("{}", l)));
 }
 
 fn emit(rx: &Receiver, last_fix: Option<Instant>) {

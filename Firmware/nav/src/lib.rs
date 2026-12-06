@@ -10,6 +10,9 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod acq;
+pub mod bcnav;
+pub mod bds;
+pub mod bdsacq;
 pub mod ca;
 pub mod eph;
 pub mod fft;

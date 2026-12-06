@@ -11,6 +11,9 @@ pub const MU_GAL: f64 = 3.986004418e14;       // m^3/s^2 (Galileo value)
 pub const OMEGA_E: f64 = 7.2921151467e-5;     // rad/s (both systems)
 const F_REL: f64 = -4.442807633e-10;          // s/m^0.5
 const F_REL_GAL: f64 = -4.442807309e-10;
+/// BeiDou: CGCS2000 earth rotation rate (mu is the Galileo value), and BDT = GPST - 14 s.
+pub const OMEGA_E_BDS: f64 = 7.292115e-5;
+pub const BDT_GPST: f64 = 14.0;
 const PI: f64 = 3.1415926535898;              // the spec's pi (semicircles -> rad)
 const HALF_WEEK: f64 = 302_400.0;
 
@@ -41,6 +44,11 @@ fn p2(e: i32) -> f64 { libm::exp2(e as f64) }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ephemeris {
     pub gal: bool,
+    /// BeiDou-3 (B-CNAV1): times in BDT (= GPS time - 14 s), CGCS2000 constants, and the
+    /// CNAV-style extra terms below; `sqrt_a` = sqrt(A0) at toe.
+    pub bds: bool,
+    pub a_dot: f64,          // BeiDou: semi-major axis rate, m/s
+    pub dn_dot: f64,         // BeiDou: mean motion difference rate, rad/s^2
     pub wn: u16,             // week number mod 1024 (GPS)
     pub ura: u8,
     pub health: u8,
@@ -123,7 +131,7 @@ impl EphCollector {
             omega: s(w3, &[(197, 8), (211, 24)]) * p2(-31) * sc,
             omegadot: s(w3, &[(241, 24)]) * p2(-43) * sc,
             idot: s(w3, &[(279, 14)]) * p2(-43) * sc,
-            tow_sf1: s1.t_start(),
+            tow_sf1: s1.t_start(), bds: false, a_dot: 0.0, dn_dot: 0.0,
         };
         eph.plausible().then_some(eph)
     }
@@ -154,7 +162,11 @@ impl Ephemeris {
     /// Same checks as ephemeris.py's sanity(): a GPS orbit, not decoding garbage.
     pub fn plausible(&self) -> bool {
         let r = self.sqrt_a * self.sqrt_a;
-        if self.gal {
+        if self.bds {
+            // BeiDou-3 MEO (a ~ 27906 km) or IGSO (~42164 km), i ~ 55 deg
+            ((27.0e6..28.8e6).contains(&r) || (41.5e6..42.8e6).contains(&r)) && (0.0..0.03).contains(&self.e)
+                && (50f64.to_radians()..60f64.to_radians()).contains(&self.i0) && fabs(self.af0) < 1e-2
+        } else if self.gal {
             // Galileo: a ~ 29600 km, i ~ 56 deg (E14/E18, in eccentric orbits, excluded)
             (29.0e6..30.2e6).contains(&r) && (0.0..0.03).contains(&self.e)
                 && (50f64.to_radians()..60f64.to_radians()).contains(&self.i0)
@@ -168,17 +180,19 @@ impl Ephemeris {
 
     /// Clock offset (s) at GPS time t, with the relativistic term (no TGD).
     pub fn clock(&self, t: f64, ek: f64) -> f64 {
-        let dt = wrap_week(t - self.toc);
-        let f = if self.gal { F_REL_GAL } else { F_REL };
+        let dt = wrap_week(t - if self.bds { BDT_GPST } else { 0.0 } - self.toc);
+        let f = if self.gal || self.bds { F_REL_GAL } else { F_REL };
         self.af0 + self.af1 * dt + self.af2 * dt * dt + f * self.e * self.sqrt_a * sin(ek)
     }
 
     /// ECEF position (m) at GPS time t, and the eccentric anomaly. Table 20-IV.
     pub fn position(&self, t: f64) -> ([f64; 3], f64) {
-        let a = self.sqrt_a * self.sqrt_a;
-        let mu = if self.gal { MU_GAL } else { MU };
-        let n = sqrt(mu / (a * a * a)) + self.dn;
-        let tk = wrap_week(t - self.toe);
+        let a0 = self.sqrt_a * self.sqrt_a;
+        let mu = if self.gal || self.bds { MU_GAL } else { MU };
+        let tk = wrap_week(t - if self.bds { BDT_GPST } else { 0.0 } - self.toe);
+        let a = a0 + self.a_dot * tk;
+        let n = sqrt(mu / (a0 * a0 * a0)) + self.dn + 0.5 * self.dn_dot * tk;
+        let we = if self.bds { OMEGA_E_BDS } else { OMEGA_E };
         let mk = self.m0 + n * tk;
         let mut ek = mk;
         for _ in 0..30 {
@@ -195,7 +209,7 @@ impl Ephemeris {
         let rk = a * (1.0 - e * cos(ek)) + self.crs * s2 + self.crc * c2;
         let ik = self.i0 + self.idot * tk + self.cis * s2 + self.cic * c2;
         let (xp, yp) = (rk * cos(uk), rk * sin(uk));
-        let om = self.omega0 + (self.omegadot - OMEGA_E) * tk - OMEGA_E * self.toe;
+        let om = self.omega0 + (self.omegadot - we) * tk - we * self.toe;
         ([xp * cos(om) - yp * cos(ik) * sin(om),
           xp * sin(om) + yp * cos(ik) * cos(om),
           yp * sin(ik)], ek)
@@ -220,5 +234,5 @@ impl Ephemeris {
     }
 
     /// Seconds since toe (for staleness checks; ephemerides are good for ~2-4 h).
-    pub fn age(&self, t: f64) -> f64 { wrap_week(t - self.toe) }
+    pub fn age(&self, t: f64) -> f64 { wrap_week(t - if self.bds { BDT_GPST } else { 0.0 } - self.toe) }
 }

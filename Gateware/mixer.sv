@@ -5,18 +5,30 @@ module carrier_mixer (
     input  logic        [31:0] carrier_fword,  // IF + Doppler; nominal 32'h4000_0000 = 4.092 MHz
     
     output logic signed [3:0]  i_mix,          // sample × cos
-    output logic signed [3:0]  q_mix           // sample × sin
+    output logic signed [3:0]  q_mix,          // sample × sin
+
+    // Carrier-phase measurement (RTK): the replica's accumulated phase since reset =
+    // whole cycles (mod 2^24) + carr_phase / 2^32. It counts IF + Doppler; the IF part
+    // is exactly 409200 cycles per 0.1 s tick (2^30 per clock), which the MCU removes.
+    output logic [31:0]        carr_phase,
+    output logic [23:0]        carr_cycles
 );
 
-    logic [31:0] carr_phase;
+    logic carr_wrap;
     code_nco carr_nco (
         .clk     (clk),
         .reset   (reset),
         .fword   (carrier_fword),     // nominal 2^30 = 32'h4000_0000 → 4.092 MHz
-        .chip_en (),                   // not needed: leave unconnected
+        .chip_en (carr_wrap),         // one pulse per whole carrier cycle
         .phase   (carr_phase),
         .enable  (1'b1)
     );
+
+    logic [23:0] cyc = '0;
+    always_ff @(posedge clk)
+        if (reset)          cyc <= '0;
+        else if (carr_wrap) cyc <= cyc + 1'b1;
+    assign carr_cycles = cyc;
 
     logic signed [3:0] lo_cos;
     logic signed [3:0] lo_sin;

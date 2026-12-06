@@ -19,6 +19,13 @@
 //!                                                  what the hot-start store held at power-up
 //!   $PGNSS,SAVE,<GPS eph>,<Galileo eph>,<OK|FAIL>  hot-start state saved (every 30 s if changed)
 //!   $PGNSS,ASRCH,<prn>,<ratio>,<TRK|FAIL>          a GPS satellite lined up by aiding
+//!   $PGNSS,BACQ,<seconds>,<found>                  BeiDou B1C search of a capture finished
+//!   $PGNSS,BSRCH,<prn>,<ratio>,<TRK|FAIL>          a BeiDou satellite's code window search
+//!   $PGNSS,BDS,<prn>:<C/N0>:<frames ok>/<failed>:<eph>,...,OFF<m>   every 10 s (B-CNAV1 decoding)
+//!   ($PGNSS,HOT gains a last field: BeiDou ephemerides; $GBGSV / $GBGSA: BeiDou satellites)
+//!   $PGNSS,RAW,<GPS week>,<second of week>,<n>     RTK raw epoch (1 Hz, at a whole GPS second),
+//!   $PGNSS,RAWS,<G|E><prn>,<pseudorange m>,<carrier cycles>,<Doppler Hz>,<C/N0>,<lock 0.1 s>
+//!                                                  then n of these; Sims/rinex.py makes RINEX
 //!   $PGNSS,LOOP,<worst pass us>,<burst read us>,<NCO write us>,<dropped lines>  every 10 s
 //! Any terminal works (USB CDC: baud rate is ignored). The navigation maths lives in the
 //! `nav` crate (host-tested against recorded runs: nav/tests/).

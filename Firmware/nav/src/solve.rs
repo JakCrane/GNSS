@@ -102,6 +102,7 @@ pub struct Obs<'a> {
     pub t_raw: f64,          // transmit time on the satellite clock (latch)
     pub doppler: f64,        // carrier Doppler, Hz, signal sense (NaN = unknown)
     pub gal: bool,           // Galileo (else GPS)
+    pub bds: bool,           // BeiDou (B1C)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -111,6 +112,7 @@ pub struct SatInfo {
     pub az: f64,             // rad
     pub resid: f64,          // m
     pub gal: bool,
+    pub bds: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -131,6 +133,8 @@ pub struct Fix {
     pub rms: f64,            // residual rms (NaN when exactly determined)
     pub n_gal: usize,        // Galileo satellites in the fix
     pub gal_offset_m: f64,   // Galileo-minus-GPS range offset (m), 0 without Galileo
+    pub n_bds: usize,        // BeiDou satellites in the fix
+    pub bds_offset_m: f64,   // BeiDou-minus-GPS range offset (m), 0 without BeiDou
     pub drift_mps: f64,      // receiver clock drift, m/s (NaN if no velocity solution)
 }
 
@@ -182,6 +186,7 @@ pub struct SolveOpts<'a> {
     /// equation, weighted like a range): it barely changes, and with it a lone Galileo
     /// satellite adds geometry instead of just fixing its own offset.
     pub gal_prior: Option<f64>,
+    pub bds_prior: Option<f64>,
 }
 
 /// Least-squares fix from one latch tick. Needs >= 4 observations (>= 5 with Galileo).
@@ -189,7 +194,9 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
     let n = obs.len().min(MAX_SATS);
     let n_gal = obs[..n].iter().filter(|o| o.gal).count();
     let prior = if n_gal > 0 { opts.gal_prior } else { None };
-    let n_unknown = if n_gal > 0 && prior.is_none() { 5 } else { 4 };
+    let n_bds = obs[..n].iter().filter(|o| o.bds).count();
+    let bprior = if n_bds > 0 { opts.bds_prior } else { None };
+    let n_unknown = 4 + (n_gal > 0 && prior.is_none()) as usize + (n_bds > 0 && bprior.is_none()) as usize;
     if n < n_unknown { return None; }
     let mut t_gps = [0f64; MAX_SATS];
     let mut r_sat = [[0f64; 3]; MAX_SATS];
@@ -203,10 +210,11 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
     let mut x: V3 = opts.x0.unwrap_or([0.0; 3]);
     let mut b = 0.0;
     let mut dg = 0.0;                                   // Galileo-minus-GPS offset, m
-    let mut h = [[0f64; 5]; MAX_SATS + 1];
-    let mut v = [0f64; MAX_SATS + 1];
+    let mut db = 0.0;                                   // BeiDou-minus-GPS offset, m
+    let mut h = [[0f64; 6]; MAX_SATS + 2];
+    let mut v = [0f64; MAX_SATS + 2];
     let mut rs_used = [[0f64; 3]; MAX_SATS];
-    let mut q = [[0f64; 5]; 5];
+    let mut q = [[0f64; 6]; 6];
     let mut converged = false;
     for it in 0..20 {
         let near_ground = norm(x) > 6.0e6;
@@ -223,22 +231,30 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
                 if let Some(io) = opts.iono { corr += iono_delay(io, lat, lon, el, az, t_rx_nom); }
             }
             let g = if obs[i].gal { 1.0 } else { 0.0 };
-            v[i] = C * (t_rx_nom - t_gps[i]) - (rng + b + g * dg + corr);
-            h[i] = [-d[0] / rng, -d[1] / rng, -d[2] / rng, 1.0, g];
+            let bd = if obs[i].bds { 1.0 } else { 0.0 };
+            v[i] = C * (t_rx_nom - t_gps[i]) - (rng + b + g * dg + bd * db + corr);
+            h[i] = [-d[0] / rng, -d[1] / rng, -d[2] / rng, 1.0, g, bd];
             rs_used[i] = rs;
         }
         // no Galileo: pin the offset to 0 with one extra equation (keeps one code path);
         // with a prior: hold it there loosely
-        let rows = if n_gal == 0 {
-            h[n] = [0.0, 0.0, 0.0, 0.0, 1.0]; v[n] = -dg; n + 1
+        let mut rows = n;
+        if n_gal == 0 {
+            h[rows] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]; v[rows] = -dg; rows += 1;
         } else if let Some(p) = prior {
-            h[n] = [0.0, 0.0, 0.0, 0.0, 1.0]; v[n] = p - dg; n + 1
-        } else { n };
-        let (dx, qq) = lsq::<5>(&h[..rows], &v[..rows])?;
+            h[rows] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]; v[rows] = p - dg; rows += 1;
+        }
+        if n_bds == 0 {
+            h[rows] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]; v[rows] = -db; rows += 1;
+        } else if let Some(p) = bprior {
+            h[rows] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]; v[rows] = p - db; rows += 1;
+        }
+        let (dx, qq) = lsq::<6>(&h[..rows], &v[..rows])?;
         q = qq;
         x = [x[0] + dx[0], x[1] + dx[1], x[2] + dx[2]];
         b += dx[3];
         dg += dx[4];
+        db += dx[5];
         let step = sqrt(dx.iter().map(|d| d * d).sum::<f64>());
         if step < 1e-4 && near_ground && it > 0 { converged = true; break; }
     }
@@ -257,12 +273,12 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
         pdop: sqrt(q[0][0] + q[1][1] + q[2][2]),
         hdop: sqrt(qenu[0][0] + qenu[1][1]), vdop: sqrt(qenu[2][2]),
         n_used: n, sats: [SatInfo::default(); MAX_SATS], vel: None, vel_enu: None, rms: f64::NAN,
-        n_gal, gal_offset_m: dg, drift_mps: f64::NAN,
+        n_gal, gal_offset_m: dg, n_bds, bds_offset_m: db, drift_mps: f64::NAN,
     };
     let mut ss = 0.0;
     for i in 0..n {
         let (el, az) = el_az(x, rs_used[i]);
-        fix.sats[i] = SatInfo { prn: obs[i].prn, el, az, resid: v[i], gal: obs[i].gal };
+        fix.sats[i] = SatInfo { prn: obs[i].prn, el, az, resid: v[i], gal: obs[i].gal, bds: obs[i].bds };
         ss += v[i] * v[i];
     }
     if n > n_unknown { fix.rms = sqrt(ss / (n - n_unknown) as f64); }

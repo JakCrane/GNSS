@@ -77,12 +77,16 @@ pub fn rmc(utc: Option<&Utc>, fix: Option<&Fix>, speed_course: Option<(f64, f64)
 }
 
 /// $GPGSA / $GAGSA: one system's PRNs used in the fix, and the DOPs.
-pub fn gsa(fix: Option<&Fix>, gal: bool) -> Line {
+/// Talker of a system: 0 GPS, 1 Galileo, 2 BeiDou.
+fn talker(sys: u8) -> &'static str { ["GP", "GA", "GB"][sys as usize] }
+fn sys_of(sat: &crate::solve::SatInfo) -> u8 { if sat.bds { 2 } else { sat.gal as u8 } }
+
+pub fn gsa(fix: Option<&Fix>, sys: u8) -> Line {
     let mut s = Line::new();
-    let _ = write!(s, "${}GSA,A,{},", if gal { "GA" } else { "GP" }, if fix.is_some() { 3 } else { 1 });
+    let _ = write!(s, "${}GSA,A,{},", talker(sys), if fix.is_some() { 3 } else { 1 });
     let mut listed = 0;
     if let Some(f) = fix {
-        for sat in f.sats[..f.n_used].iter().filter(|x| x.gal == gal).take(12) {
+        for sat in f.sats[..f.n_used].iter().filter(|x| sys_of(x) == sys).take(12) {
             let _ = write!(s, "{:02},", sat.prn);
             listed += 1;
         }
@@ -108,11 +112,11 @@ pub struct InView {
 }
 
 /// $GPGSV / $GAGSV sentences (4 satellites each) for one system's tracked satellites.
-pub fn gsv(sats: &[InView], gal: bool, mut out: impl FnMut(&Line)) {
+pub fn gsv(sats: &[InView], sys: u8, mut out: impl FnMut(&Line)) {
     let total = sats.len().max(1).div_ceil(4);
     for m in 0..total {
         let mut s = Line::new();
-        let _ = write!(s, "${}GSV,{},{},{:02}", if gal { "GA" } else { "GP" }, total, m + 1, sats.len());
+        let _ = write!(s, "${}GSV,{},{},{:02}", talker(sys), total, m + 1, sats.len());
         for v in sats.iter().skip(4 * m).take(4) {
             let _ = write!(s, ",{:02},", v.prn);
             if let Some((el, az)) = v.el_az {
