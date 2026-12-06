@@ -1,0 +1,4 @@
+======== RUN 1: /home/jack/Documents/GNSS/Sims/runs/20261206_180511
+no channels were tracked (see search.txt / acquisition.txt)
+
+no DLL recordings to decode

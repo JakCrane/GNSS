@@ -129,7 +129,7 @@ def capture(s: serial.Serial) -> bytes:
     deadline = time.time() + 20
     while time.time() < deadline:
         line = s.readline().decode(errors="ignore").strip()
-        if not line:
+        if not line or line.startswith("$"):   # NMEA from the nav task can interleave
             continue
         if line == "capture: failed":
             sys.exit("firmware reported capture: failed")
