@@ -77,6 +77,10 @@ const GAL_WIN: f64 = 12.0;                        // chips either side
 const GAL_DWELL: u8 = 2;
 const GAL_MIN_RATIO: f64 = 6.0;                   // window peak / mean (noise alone reached 3.9 on the bench)
 const GAL_LOST_WINDOW: u32 = 250;                 // dumps per C/N0 window (1 s)
+/// Galileo's 4 ms integration puts the noise-only reading of the C/N0 estimate ~6 dB
+/// lower (~19 dB-Hz against ~25 for GPS), and the pilot it tracks has half the signal:
+/// keep Galileo satellites down to 24 dB-Hz.
+const LOST_CN0_GAL: f32 = 24.0;
 const GAL_REF_MAX_AGE: Duration = Duration::from_secs(400);
 const CHIPS_PER_S: f64 = 1.023e6;
 const L1_HZ: f64 = 1575.42e6;
@@ -582,7 +586,7 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
             false_lock = !c.gal && o.false_lock && c.front.cn0 >= FL_MIN_CN0;
             c.cn0_n += 1;
             if c.cn0_n % if c.gal { GAL_LOST_WINDOW } else { 1000 } == 0 {
-                let weak = !(c.front.cn0 >= LOST_CN0);
+                let weak = !(c.front.cn0 >= if c.gal { LOST_CN0_GAL } else { LOST_CN0 });
                 c.low = if weak { c.low + 1 } else { 0 };
                 if c.fl_try > 0 {
                     if weak { false_lock = true; }                     // that guess lost the signal

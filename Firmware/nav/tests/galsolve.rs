@@ -92,12 +92,19 @@ fn galileo_coarse_time_and_combined_fix() {
     for (prn, e) in &gps { obs.push((*prn, *e, synth_t_raw(e, x, t_rx, 0.0), false)); }
     for (prn, e) in &gal { obs.push((*prn, *e, synth_t_raw(e, x, t_rx, dg), true)); }
     let list: Vec<Obs> = obs.iter().map(|(p, e, t, g)| Obs { prn: *p, eph: e, t_raw: *t, doppler: f64::NAN, gal: *g }).collect();
-    let f = solve(&list, &SolveOpts { tropo: true, iono: None, x0: None }).unwrap();
+    let f = solve(&list, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None }).unwrap();
     let err = ((f.pos[0]-x[0]).powi(2) + (f.pos[1]-x[1]).powi(2) + (f.pos[2]-x[2]).powi(2)).sqrt();
     println!("combined fix: {} sats ({} Galileo), position error {:.4} m, offset {:.3} m (planted {dg}), t_rx error {:.2} ns, PDOP {:.2}",
              f.n_used, f.n_gal, err, f.gal_offset_m, (f.t_rx - t_rx) * 1e9, f.pdop);
     assert_eq!(f.n_gal, gal.len());
     assert!(err < 0.01 && (f.gal_offset_m - dg).abs() < 0.01 && (f.t_rx - t_rx).abs() < 1e-10);
-    let g = solve(&list[..4], &SolveOpts { tropo: true, iono: None, x0: None }).unwrap();
+    let g = solve(&list[..4], &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None }).unwrap();
     println!("GPS only: PDOP {:.2} -> with Galileo {:.2}", g.pdop, f.pdop);
+    // 3 GPS + 1 Galileo with the offset known: still a fix (impossible without the prior)
+    let few: Vec<Obs> = vec![list[0], list[1], list[2], list[4]];
+    assert!(solve(&few, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None }).is_none());
+    let h = solve(&few, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: Some(dg) }).unwrap();
+    let err = ((h.pos[0]-x[0]).powi(2) + (h.pos[1]-x[1]).powi(2) + (h.pos[2]-x[2]).powi(2)).sqrt();
+    println!("3 GPS + 1 Galileo with the offset prior: position error {:.4} m, PDOP {:.1}", err, h.pdop);
+    assert!(err < 0.05);
 }

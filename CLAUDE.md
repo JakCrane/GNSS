@@ -1,0 +1,19 @@
+# GNSS receiver project: notes for Claude
+
+Homemade GPS L1 C/A + Galileo E1 receiver: MAX2769B RF front end -> ECP5 FPGA
+(correlators, `Gateware/`) -> STM32H743 MCU (tracking, navigation, NMEA, `Firmware/`,
+maths in `Firmware/nav/`), with Python analysis tools in `Sims/`.
+
+- Flash the board: `Firmware/flash.sh` (builds firmware + embeds `Gateware/build/top.bit`;
+  rebuild the bitstream with `Gateware/compile.sh` first if the gateware changed).
+- Board output: NMEA + `$PGNSS,...` status lines on the USB serial port (auto mode).
+  Command list and sentence meanings: top of `Firmware/src/main.rs`.
+- Logging outdoors: `python3 Sims/log_board.py`; raw-data runs: `Sims/field.sh` (track.py).
+
+## RF front end (MAX2769B) settings
+
+See `Docs/max2769.md`. In short, as commands typed on the board's serial port:
+- "widen the band-pass filter" / "widen the IF filter" -> `rf 0 A2939B3` (4.2 MHz)
+- "put the filter back" / normal setting -> `lna 2` (2.5 MHz, LNA2 forced; the boot default)
+- even wider: `rf 0 A2939AB` (9.66 MHz)
+These last until the next power cycle.

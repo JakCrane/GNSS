@@ -251,5 +251,10 @@ fn gal_report(rx: &Receiver) {
         let _ = core::fmt::Write::write_fmt(&mut l, format_args!(",{}:{:.0}:{}/{}:{}:{}",
             g.prn, if g.cn0.is_finite() { g.cn0 } else { 0.0 }, g.pages_ok, g.pages_bad, conv, g.eph as u8));
     }
+    // last field: the learned Galileo-GPS offset, m (blank until measured)
+    let _ = match rx.gal_offset() {
+        Some(o) => core::fmt::Write::write_fmt(&mut l, format_args!(",OFF{:.1}", o)),
+        None => core::fmt::Write::write_str(&mut l, ",OFF"),
+    };
     usb::send(&nav::nmea::sentence(format_args!("{}", l)));
 }

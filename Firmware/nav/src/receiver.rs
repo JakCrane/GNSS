@@ -96,6 +96,8 @@ pub struct Receiver {
     last_utc: Option<Utc>,
     x0: Option<V3>,
     pub subframes: u32,
+    /// Galileo-GPS range offset (m), learned from fixes where it is over-determined.
+    gal_offset: Option<f64>,
 }
 
 impl Default for Receiver {
@@ -121,6 +123,7 @@ impl Receiver {
             last_utc: None,
             x0: None,
             subframes: 0,
+            gal_offset: None,
         }
     }
 
@@ -197,6 +200,9 @@ impl Receiver {
     }
 
     /// Galileo channels tracking, and with ephemeris.
+    /// The learned Galileo-GPS offset (m), if any.
+    pub fn gal_offset(&self) -> Option<f64> { self.gal_offset }
+
     pub fn gal_counts(&self) -> (usize, usize) {
         let mut n = (0, 0);
         for c in self.ch.iter().filter(|c| c.active && c.gal) {
@@ -256,7 +262,8 @@ impl Receiver {
         }
         // all ranges are 64-90 ms: a spread beyond 25 ms means a timeline is off
         if n > 0 && tmax - tmin > 0.025 { n = 0; }
-        let opts = SolveOpts { tropo: self.use_tropo, iono: if self.use_iono { self.iono.as_ref() } else { None }, x0: self.x0 };
+        let opts = SolveOpts { tropo: self.use_tropo, iono: if self.use_iono { self.iono.as_ref() } else { None },
+                               x0: self.x0, gal_prior: None };
 
         // 1. GPS on its own, when it can: the position + time Galileo ranges hang off
         let gps_fix = if n >= 4 {
@@ -294,8 +301,22 @@ impl Receiver {
         // 3. everything together (GPS-only when no Galileo range was added)
         let fix = if na > n {
             let list: [Obs; NCH] = core::array::from_fn(|i| all[i].unwrap_or(all[0].unwrap()));
-            let o = SolveOpts { x0: coarse.map(|c| c.0).or(opts.x0), ..opts };
-            solve(&list[..na], &o).or(gps_fix)
+            let o = SolveOpts { x0: coarse.map(|c| c.0).or(opts.x0), gal_prior: self.gal_offset, ..opts };
+            let f = solve(&list[..na], &o);
+            // learn the offset where the fix over-determines it (>= 6 ranges, or 2+ Galileo)
+            if let Some(f) = f.as_ref() {
+                if f.n_used >= 6 || f.n_gal >= 2 {
+                    self.gal_offset = Some(match self.gal_offset {
+                        Some(g) => g + 0.1 * (f.gal_offset_m - g),
+                        None => f.gal_offset_m,
+                    });
+                }
+            }
+            match (f, gps_fix) {
+                // a combined fix with impossible geometry: GPS alone, if that is sane
+                (Some(f), Some(g)) if f.pdop > 50.0 => Some(g),
+                (f, g) => f.or(g),
+            }
         } else {
             gps_fix
         }?;

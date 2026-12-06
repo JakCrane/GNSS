@@ -177,13 +177,18 @@ pub struct SolveOpts<'a> {
     pub tropo: bool,
     pub iono: Option<&'a Iono>,
     pub x0: Option<V3>,
+    /// A previous estimate of the Galileo-GPS offset (m), held loosely (as one more
+    /// equation, weighted like a range): it barely changes, and with it a lone Galileo
+    /// satellite adds geometry instead of just fixing its own offset.
+    pub gal_prior: Option<f64>,
 }
 
 /// Least-squares fix from one latch tick. Needs >= 4 observations (>= 5 with Galileo).
 pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
     let n = obs.len().min(MAX_SATS);
     let n_gal = obs[..n].iter().filter(|o| o.gal).count();
-    let n_unknown = if n_gal > 0 { 5 } else { 4 };
+    let prior = if n_gal > 0 { opts.gal_prior } else { None };
+    let n_unknown = if n_gal > 0 && prior.is_none() { 5 } else { 4 };
     if n < n_unknown { return None; }
     let mut t_gps = [0f64; MAX_SATS];
     let mut r_sat = [[0f64; 3]; MAX_SATS];
@@ -221,8 +226,13 @@ pub fn solve(obs: &[Obs], opts: &SolveOpts) -> Option<Fix> {
             h[i] = [-d[0] / rng, -d[1] / rng, -d[2] / rng, 1.0, g];
             rs_used[i] = rs;
         }
-        // no Galileo: pin the offset to 0 with one extra equation (keeps one code path)
-        let rows = if n_gal == 0 { h[n] = [0.0, 0.0, 0.0, 0.0, 1.0]; v[n] = -dg; n + 1 } else { n };
+        // no Galileo: pin the offset to 0 with one extra equation (keeps one code path);
+        // with a prior: hold it there loosely
+        let rows = if n_gal == 0 {
+            h[n] = [0.0, 0.0, 0.0, 0.0, 1.0]; v[n] = -dg; n + 1
+        } else if let Some(p) = prior {
+            h[n] = [0.0, 0.0, 0.0, 0.0, 1.0]; v[n] = p - dg; n + 1
+        } else { n };
         let (dx, qq) = lsq::<5>(&h[..rows], &v[..rows])?;
         q = qq;
         x = [x[0] + dx[0], x[1] + dx[1], x[2] + dx[2]];
