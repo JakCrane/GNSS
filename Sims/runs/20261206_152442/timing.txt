@@ -1,0 +1,8 @@
+     1.0  loop: pass max 346 us | read all 314 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     2.0  loop: pass max 345 us | read all 314 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     3.0  loop: pass max 345 us | read all 314 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     4.0  loop: pass max 345 us | read all 314 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     5.0  loop: pass max 345 us | read all 314 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     6.0  loop: pass max 346 us | read all 315 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     6.9  loop: pass max 446 us | read all 315 nco all 25 | per ch: upd 5 out 11 us | dropped 0 usb_err 0 cleared 0
+     7.8  loop: pass max 462 us | read all 315 nco all 26 | per ch: upd 5 out 12 us | dropped 0 usb_err 0 cleared 0

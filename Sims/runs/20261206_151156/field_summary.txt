@@ -1,0 +1,15 @@
+======== RUN 1: /home/jack/Documents/GNSS/Sims/runs/20261206_151156
+ch PRN search |   DLL: |P| start->end held | PLL locked   f start->end (Hz) | data gaps (dll/pll)
+ 0  29   22.7 |      5528 ->    5455  yes |          -                   - | 0/16880 / -
+ 1  28   27.8 |      4154 ->    4169  yes |          -                   - | 0/10370 / -
+
+ch0  PLL: locked (cos2phi > 0.6) 94% of the time after the FLL stage; loop frequency +20.43 -> +39.95 Hz (200 ms averages)
+ch0  C/N0 estimate while locked: 42.4 dB-Hz
+ch0  frames: 2 subframes passed parity
+ch1  PLL: locked (cos2phi > 0.6) 100% of the time after the FLL stage; loop frequency +13.30 -> +24.51 Hz (200 ms averages)
+ch1  C/N0 estimate while locked: 37.7 dB-Hz
+ch1  frames: 1 subframes passed parity
+ch0  subframe IDs [1, 2]
+ch0  GPS time of last subframe: Sun 15:12:42
+ch1  subframe IDs [2]
+ch1  GPS time of last subframe: Sun 15:12:42

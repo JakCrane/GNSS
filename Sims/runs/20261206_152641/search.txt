@@ -1,0 +1,4 @@
+ch0 PRN 31 doppler +1417.5: search: n=0 step 301 peak 115083364 mean 1726400 ratio 66.7
+ch1 PRN 29 doppler +137.3: search: n=1 step 1528 peak 30562152 mean 1665760 ratio 18.3
+ch2 PRN 28 doppler -537.6: search: n=2 step 214 peak 56408508 mean 1639601 ratio 34.4
+ch3 PRN 26 doppler +2982.9: search: n=3 step 1308 peak 26552654 mean 1655556 ratio 16.0

@@ -1,0 +1,1 @@
+ch0 PRN 25 doppler -2392.1: search: n=0 step 1946 peak 21825386 mean 1549744 ratio 14.1

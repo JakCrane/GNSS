@@ -1,0 +1,6 @@
+======== RUN 1: /home/jack/Documents/GNSS/Sims/runs/20261206_152442
+no channels were tracked (see search.txt / acquisition.txt)
+
+ch0  PLL: locked (cos2phi > 0.6) 100% of the time after the FLL stage; loop frequency +23.55 -> +27.36 Hz (200 ms averages)
+ch0  C/N0 estimate while locked: 39.5 dB-Hz
+ch0  frames: 0 subframes passed parity
