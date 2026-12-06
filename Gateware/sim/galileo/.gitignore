@@ -1,0 +1,4 @@
+obj_dir/
+*.hex
+info.json
+verilator.log

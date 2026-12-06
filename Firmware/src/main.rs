@@ -18,6 +18,9 @@
 //!                          auto off; ch, srch, trk, cap do too; closing the port: auto on)
 //!   ch <n> <prn> <doppler>, srch <n>, trk <n> [pll], cap, csign, spi <MHz>, spitest [n]
 //!   cand <prn> <doppler> [force]   (testing) hand the auto channel manager a satellite
+//!   lna 2 | lna auto       MAX2769 LNA: always LNA2 (set at boot; the only input wired to
+//!                          the antenna) / the chip default (LNA1 unless an active antenna)
+//!   rf <reg> <hex>         write a MAX2769 register (CONF1..CONF3 only)
 //!   dfu                    reboot into the USB bootloader (flash.sh does this)
 
 #![no_std]
@@ -112,6 +115,16 @@ async fn main(spawner: Spawner) {
         bus.ensure_image(fpga::BITSTREAM).await
     };
     let boot = fpga.hold_in_reset().boot_from_flash().await;
+    // The antenna connector goes to the MAX2769's LNA2 only: force LNA2, so passive
+    // antennas work too (by default the chip uses LNA1 unless an active antenna draws
+    // bias current). Only LNAMODE differs from the power-on default.
+    let rf = match boot {
+        Ok(()) => match fpga.rf_write(0, fpga::max2769::CONF1_LNA2).await {
+            Ok(()) => "rf: LNA2 forced (CONF1 = A2939A3)\r\n",
+            Err(_) => "rf: CONF1 write FAILED (chip on defaults)\r\n",
+        },
+        Err(_) => "rf: not configured (FPGA not booted)\r\n",
+    };
     let banner = tracking::Banner {
         flash: match written {
             Ok(true) => "flash: rewritten\r\n",
@@ -125,6 +138,7 @@ async fn main(spawner: Spawner) {
             Err(fpga::BootErr::InitTimeout) => "boot: INITN never went high\r\n",
             Err(fpga::BootErr::DoneTimeout) => "boot: DONE never went high\r\n",
         },
+        rf,
     };
 
     // Tracking on the high-priority executor; this (thread-mode) task becomes the nav task.

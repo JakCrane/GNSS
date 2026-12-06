@@ -7,6 +7,9 @@ module top (
     output logic mcu_irq,          // high while any channel has an unread dump (pin 23 -> MCU PC10)
     output logic rf_shdn_n,
     output logic rf_idle_n,
+    output logic rf_cs_n,          // MAX2769 3-wire configuration bus
+    output logic rf_sclk,
+    output logic rf_sdata,
     input logic rf_ld,
     input logic rf_i0,
     input logic rf_i1
@@ -64,11 +67,13 @@ module top (
                                    : (i0_sync ? -3'sd3 : -3'sd1);
 
     // per-channel buses: channel i in bits [i*W +: W]
-    logic [NCH-1:0]    ch_reset, ch_slew_load, dump;
+    logic [NCH-1:0]    ch_reset, ch_gal, ch_slew_load, dump, code_we;
+    logic [8:0]        code_waddr;
+    logic [15:0]       code_wdata;
     logic [NCH*6-1:0]  ch_prn;
     logic [NCH*32-1:0] ch_code_fword, ch_carr_fword;
     logic [NCH*16-1:0] ch_slew;
-    logic [NCH*20-1:0] ie, qe, ip, qp, il, ql;
+    logic [NCH*20-1:0] ie, qe, ip, qp, il, ql, ipd, qpd;
 
 // ---- measurement tick: every 100 ms, the same clock edge for every channel
     localparam int MEAS_CLKS = 1_636_800;       // 0.1 s × 16.368 MHz
@@ -79,32 +84,49 @@ module top (
         meas_div  <= (meas_div == 21'(MEAS_CLKS - 1)) ? '0 : meas_div + 1'b1;
     end
 
-    logic [NCH*10-1:0] chip_idx;
+    logic [NCH*12-1:0] chip_idx;
     logic [NCH*16-1:0] code_phase;
 
     for (genvar i = 0; i < NCH; i++) begin : g_ch
         channel ch (
             .clk           (clk),
             .reset         (ch_reset[i]),
+            .gal           (ch_gal[i]),
             .prn           (ch_prn[i*6 +: 6]),
             .code_fword    (ch_code_fword[i*32 +: 32]),
             .carrier_fword (ch_carr_fword[i*32 +: 32]),
             .sample        (sample),
             .slew          (ch_slew[i*16 +: 16]),
             .slew_load     (ch_slew_load[i]),
+            .code_we       (code_we[i]),
+            .code_waddr    (code_waddr),
+            .code_wdata    (code_wdata),
 
             .ie (ie[i*20 +: 20]), .qe (qe[i*20 +: 20]),
             .ip (ip[i*20 +: 20]), .qp (qp[i*20 +: 20]),
             .il (il[i*20 +: 20]), .ql (ql[i*20 +: 20]),
+            .ipd (ipd[i*20 +: 20]), .qpd (qpd[i*20 +: 20]),
             .early(), .prompt(), .late(), 
             .dump          (dump[i]),
             .epoch(),
-            .chip_idx(chip_idx[i*10 +: 10]),
+            .chip_idx(chip_idx[i*12 +: 12]),
             .code_phase(code_phase[i*16 +: 16])
         );
     end
 
     logic cap_start, cap_next;
+    logic [31:0] rf_word;
+    logic        rf_start, rf_busy;
+
+    rf3w rf_cfg (
+        .clk   (clk),
+        .start (rf_start),
+        .word  (rf_word),
+        .busy  (rf_busy),
+        .cs_n  (rf_cs_n),
+        .sclk  (rf_sclk),
+        .sdata (rf_sdata)
+    );
 
     regs #(.NCH(NCH)) regs_i (
         .clk            (clk),
@@ -118,9 +140,11 @@ module top (
         .active         (spi_active),
         .dump           (dump),
         .ie(ie), .qe(qe), .ip(ip), .qp(qp), .il(il), .ql(ql),
+        .ipd(ipd), .qpd(qpd),
         .meas_tick      (meas_tick),
         .chip_idx       (chip_idx),
         .code_phase     (code_phase),
+        .rf_busy        (rf_busy),
 
         .tx_byte        (tx_byte),
         .irq            (mcu_irq),
@@ -130,11 +154,17 @@ module top (
         .cap_next       (cap_next),
         
         .ch_reset       (ch_reset),
+        .ch_gal         (ch_gal),
+        .code_we        (code_we),
+        .code_waddr     (code_waddr),
+        .code_wdata     (code_wdata),
         .ch_prn         (ch_prn),
         .ch_code_fword  (ch_code_fword),
         .ch_carr_fword  (ch_carr_fword),
         .ch_slew        (ch_slew),
-        .ch_slew_load   (ch_slew_load)
+        .ch_slew_load   (ch_slew_load),
+        .rf_word        (rf_word),
+        .rf_start       (rf_start)
     );
 
     capture cap (

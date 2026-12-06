@@ -43,6 +43,9 @@ pub enum Cmd {
     /// satellite as if acquisition had found it; with "force" it is tracked whatever the
     /// code search finds (on noise: exercises tracking, nav and loss handling).
     Cand { prn: u8, doppler: f32, force: bool },
+    /// rf <reg> <hex>: write a MAX2769 register (CONF1..CONF3 only, see max2769::safe).
+    /// lna 2 / lna auto: CONF1 with LNA2 forced (the boot setting) / the chip's default.
+    RfWrite { reg: u8, data: u32 },
 }
 
 pub static CMDS: Channel<CriticalSectionRawMutex, Cmd, 4> = Channel::new();
@@ -69,6 +72,21 @@ async fn handle(line: &str) {
             let force = words.next() == Some("force");
             if let (Some(prn @ 1..=32), Some(doppler)) = (prn, dop) {
                 CMDS.send(Cmd::Cand { prn, doppler, force }).await;
+            }
+        }
+        Some("rf") => {
+            let reg = words.next().and_then(|s| s.parse::<u8>().ok());
+            let data = words.next().and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+            if let (Some(reg), Some(data)) = (reg, data) {
+                CMDS.send(Cmd::RfWrite { reg, data }).await;
+            }
+        }
+        Some("lna") => {
+            use crate::fpga::max2769::{CONF1_DEFAULT, CONF1_LNA2};
+            match words.next() {
+                Some("2") => CMDS.send(Cmd::RfWrite { reg: 0, data: CONF1_LNA2 }).await,
+                Some("auto") => CMDS.send(Cmd::RfWrite { reg: 0, data: CONF1_DEFAULT }).await,
+                _ => {}
             }
         }
         Some("auto") => match words.next() {

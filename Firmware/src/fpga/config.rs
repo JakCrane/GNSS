@@ -15,8 +15,9 @@ const REG_CAP_CTRL:  u8 = 0x02;   // write bit 0 = 1: start a capture
 const REG_CAP_DATA:  u8 = 0x03;   // each read = next captured byte
 const REG_DUMPFLAGS: u8 = 0x04;   // bit i = channel i dumped since last read; reading clears
 const REG_NCH:       u8 = 0x05;   // number of channels in this bitstream
-const REG_ALLRES:    u8 = 0x06;   // streaming read: every channel's 19 result bytes, ch0 first (clears dump flags)
-const REG_NCO_ALL:   u8 = 0x07;   // streaming write: [mask] then code(4) carr(4) per channel
+const REG_ALLRES:    u8 = 0x06;   // streaming read: every channel's 25 result bytes, ch0 first (clears dump flags)
+const REG_NCO_ALL:   u8 = 0x07;
+const REG_RFCFG:     u8 = 0x08;   // write 4 bytes LE: one MAX2769 word {data[27:0], addr[3:0]}   // streaming write: [mask] then code(4) carr(4) per channel
 const REG_CH_SEL:    u8 = 0x0F;   // which channel 0x10..0x32 refer to
 const REG_CH_CTRL:   u8 = 0x10;   // then PRN (0x11), code fword (0x12..15), carrier fword (0x16..19)
 const REG_CODE:      u8 = 0x12;   // code fword, then carrier fword
@@ -27,13 +28,40 @@ const REG_MEAS:      u8 = 0x40;   // tick count, then per channel: chip (u16 LE)
 
 const ID_VALUE:        u8 = 0x5A;
 const STATUS_CAP_BUSY: u8 = 0x02;
+const STATUS_RF_BUSY: u8 = 0x04;
+
+/// MAX2769B register values (datasheet Table 6 / Table 7).
+pub mod max2769 {
+    /// CONF1 power-on default: LNAMODE = 00, "LNA selection gated by the antenna bias
+    /// circuit": LNA1 unless an active antenna draws current (ANTFLAG), then LNA2.
+    pub const CONF1_DEFAULT: u32 = 0xA2919A3;
+    /// The same with LNAMODE (bits 14:13) = 01: LNA2 always. This board wires the antenna
+    /// connector to LNA2 only (LNA1 is unconnected), so a passive antenna - which draws no
+    /// bias current - otherwise gets the unconnected LNA1 and the receiver sees only noise.
+    pub const CONF1_LNA2: u32 = (CONF1_DEFAULT & !(3 << 13)) | (1 << 13);
+    const CHIPEN: u32 = 1 << 27;
+    const IDLE: u32 = 1 << 26;
+
+    /// Writes allowed from the command line. The FPGA's own clock comes from the MAX2769,
+    /// so anything that could stop it (chip disable, idle, or the PLL / clock registers
+    /// 3..9) is refused: it would take the FPGA - and this write path - down until a power
+    /// cycle. CONF1..CONF3 (RF, IF filter, AGC, output format) only.
+    pub fn safe(reg: u8, data: u32) -> bool {
+        match reg {
+            0 => data & CHIPEN != 0 && data & IDLE == 0 && data >> 28 == 0,
+            1 | 2 => data >> 28 == 0,
+            _ => false,
+        }
+    }
+}
 const CAP_START:       u8 = 0x01;
 
 const SPI_READ_MASK: u8 = 0x7F;  // header bit 7 = 0: read
 const SPI_WRITE_BIT: u8 = 0x80;  // header bit 7 = 1: write
 
 /// Bytes in one correlator snapshot (REG_RESULTS..=REG_DUMPCNT).
-pub const RESULTS_BYTES: usize = 19;
+/// 6 x int24 (E, P, L as I, Q) + dump count + 2 x int24 (Galileo data prompt I, Q; 0 for GPS).
+pub const RESULTS_BYTES: usize = 25;
 
 /// Most channels a bitstream can have (regs.sv: sel is 3 bits).
 pub const MAX_CH: usize = 8;
@@ -158,6 +186,21 @@ impl Fpga {
         }
     }
 
+    /// Write one MAX2769 register (`reg` 0..9, 28-bit `data`) through the FPGA's 3-wire
+    /// master. Waits for any previous word to finish (each takes ~36 us).
+    pub async fn rf_write(&mut self, reg: u8, data: u32) -> Result<(), spi::Error> {
+        let start = Instant::now();
+        loop {
+            let mut st = [0u8; 1];
+            self.read_regs(REG_STATUS, &mut st).await?;
+            if st[0] & STATUS_RF_BUSY == 0 { break; }
+            if start.elapsed() > Duration::from_millis(5) { return Err(spi::Error::Overrun); }
+            Timer::after_micros(20).await;
+        }
+        let word = (data << 4) | (reg as u32 & 0xF);
+        self.write_regs(REG_RFCFG, &word.to_le_bytes()).await
+    }
+
     /// Start a capture without waiting for it (see `capture_busy`).
     pub async fn capture_start(&mut self) -> Result<(), spi::Error> {
         self.write_regs(REG_CAP_CTRL, &[CAP_START]).await
@@ -250,7 +293,7 @@ impl Fpga {
     }
 
     /// Every channel's correlators in one SPI frame (out.len() = RESULTS_BYTES * channels),
-    /// channel 0 first, each in the 0x20..0x32 layout. Also clears the dump flags / IRQ.
+    /// channel 0 first, each in the 0x20..0x38 layout. Also clears the dump flags / IRQ.
     pub async fn read_all_results(&mut self, out: &mut [u8]) -> Result<(), spi::Error> {
         self.read_regs(REG_ALLRES, out).await
     }
@@ -418,8 +461,8 @@ pub struct Correlators {
 }
 
 impl Correlators {
-    /// One channel's 19 result bytes (6 x int24 LE + dump count), as read from
-    /// 0x20..0x32 or one channel's slice of the 0x06 burst.
+    /// One channel's result bytes (6 x int24 LE + dump count, then the Galileo data prompt), as read from
+    /// 0x20..0x38 or one channel's slice of the 0x06 burst.
     pub fn parse(s: &[u8]) -> Self {
         Correlators {
             ie: i24(&s[0..]),  qe: i24(&s[3..]),

@@ -12,20 +12,28 @@ module regs #(
     input  logic       active,                  // from mcu_spi: CS low
     input  logic [NCH-1:0]    dump,
     input  logic [NCH*20-1:0] ie, qe, ip, qp, il, ql,
+    input  logic [NCH*20-1:0] ipd, qpd,         // Galileo data prompt (0 in GPS mode)
     input  logic              meas_tick,
-    input  logic [NCH*10-1:0] chip_idx,
+    input  logic [NCH*12-1:0] chip_idx,
     input  logic [NCH*16-1:0] code_phase,
+    input  logic              rf_busy,          // MAX2769 3-wire word still going out
 
     output logic [7:0] tx_byte,
     output logic       irq,                     // high while any channel has an unread dump
     output logic       cap_start,
     output logic       cap_next,
     output logic [NCH-1:0]    ch_reset,
+    output logic [NCH-1:0]    ch_gal,           // 1: channel in Galileo E1 mode
+    output logic [NCH-1:0]    code_we,          // Galileo code memory write, one channel
+    output logic [8:0]        code_waddr,
+    output logic [15:0]       code_wdata,
     output logic [NCH*6-1:0]  ch_prn,
     output logic [NCH*32-1:0] ch_code_fword,
     output logic [NCH*32-1:0] ch_carr_fword,
     output logic [NCH*16-1:0] ch_slew,
-    output logic [NCH-1:0]    ch_slew_load
+    output logic [NCH-1:0]    ch_slew_load,
+    output logic [31:0]       rf_word,          // to rf3w: data[27:0], address[3:0]
+    output logic              rf_start
 );
     // random info, id health check ect
     localparam logic [6:0] A_ID        = 7'h00;
@@ -34,26 +42,33 @@ module regs #(
     localparam logic [6:0] A_CAPDATA   = 7'h03;   // each read = next captured byte
     localparam logic [6:0] A_DUMPFLAGS = 7'h04;   // bit i = channel i dumped since last read; reading clears
     localparam logic [6:0] A_NCH       = 7'h05;   // number of channels in this build
-    localparam logic [6:0] A_ALLRES    = 7'h06;   // read:  every channel's 19 result bytes, ch0 first (streaming)
+    localparam logic [6:0] A_ALLRES    = 7'h06;   // read:  every channel's 25 result bytes, ch0 first (streaming)
                                                   //        reading it also clears the dump flags, like 0x04
     localparam logic [6:0] A_NCO_ALL   = 7'h07;   // write: [mask] then 8 bytes per channel: code[4], carr[4] (streaming)
+    localparam logic [6:0] A_RFCFG     = 7'h08;   // write 4 bytes LE (0x08..0x0B): a MAX2769 word,
+                                                  // {data[27:0], addr[3:0]}; sent at frame end.
+                                                  // STATUS bit 2 = still sending.
+    localparam logic [6:0] A_CODEMEM   = 7'h0C;   // write (streaming) to channel `sel`'s Galileo code
+                                                  // memory: [word addr lo, hi] then byte pairs
+                                                  // (E1-C byte, E1-B byte), one 16-bit word each
 
     localparam logic [6:0] A_CH_SEL    = 7'h0F;   // which channel 0x10..0x32 refer to
     // DLL fix
-    localparam logic [6:0] A_CH_CTRL   = 7'h10;   // bit 0 = hold channel in reset
+    localparam logic [6:0] A_CH_CTRL   = 7'h10;   // bit 0 = hold channel in reset, bit 1 = Galileo E1 mode
     localparam logic [6:0] A_CH_PRN    = 7'h11;
     localparam logic [6:0] A_CODE      = 7'h12;   // 4 bytes LE: 0x12..0x15
     localparam logic [6:0] A_CARR      = 7'h16;   // 4 bytes LE: 0x16..0x19
     localparam logic [6:0] A_SLEW      = 7'h1A;   // 2 bytes LE: 0x1A..0x1B, high byte arms it
 
-    localparam logic [6:0] A_RESULTS   = 7'h20;   // 6 x int24 LE + dump count: 0x20..0x32
-    localparam logic [6:0] A_DUMPCNT   = 7'h32;
+    localparam logic [6:0] A_RESULTS   = 7'h20;   // 6 x int24 LE + dump count + 2 x int24: 0x20..0x38
+    localparam logic [6:0] A_DUMPCNT   = 7'h32;   //   (0x33..0x38: Galileo data prompt I, Q)
+    localparam logic [6:0] A_RES_END   = 7'h38;
 
     localparam logic [6:0] A_MEAS      = 7'h40;   // tick, then 5 bytes per channel
     localparam int         MEAS_BYTES = 1 + 5 * NCH;
     localparam logic [6:0] A_MEAS_END = A_MEAS + 7'(MEAS_BYTES - 1);
 
-    localparam int         RES_BYTES = 19;
+    localparam int         RES_BYTES = 25;
     localparam int         ALL_BYTES = RES_BYTES * NCH;
 
     // ---------------------------------------------------------------- SPI framing
@@ -63,7 +78,8 @@ module regs #(
     logic       is_write  = 1'b0;            // remembered from the header
 
     // streaming addresses stay put: every byte of the frame goes to / comes from the same port
-    wire       stream_addr = (addr == A_CAPDATA) || (addr == A_ALLRES) || (addr == A_NCO_ALL);
+    wire       stream_addr = (addr == A_CAPDATA) || (addr == A_ALLRES) || (addr == A_NCO_ALL)
+                          || (addr == A_CODEMEM);
     wire [6:0] next_addr   = stream_addr ? addr : addr + 1'b1;
     wire [6:0] rd_addr     = rx_first ? hdr_addr : next_addr;
 
@@ -118,6 +134,7 @@ module regs #(
     // Written byte by byte during a frame; copied to the live registers at frame end so a
     // channel never sees half a frequency word.
     logic [NCH-1:0]    sh_rst  = '1;                       // start held in reset
+    logic [NCH-1:0]    sh_gal  = '0;                       // start in GPS mode
     logic [NCH*6-1:0]  sh_prn  = '0;
     logic [NCH*32-1:0] sh_code = {NCH{32'h1000_0000}};     // nominal 1.023 MHz
     logic [NCH*32-1:0] sh_carr = {NCH{32'h4000_0000}};     // nominal 4.092 MHz
@@ -128,7 +145,10 @@ module regs #(
             if (addr == A_CH_SEL) sel <= rx_byte[2:0];
             if (sel_ok) begin
                 case (addr)
-                    A_CH_CTRL:     sh_rst[sel]                   <= rx_byte[0];
+                    A_CH_CTRL:     begin
+                                       sh_rst[sel] <= rx_byte[0];
+                                       sh_gal[sel] <= rx_byte[1];
+                                   end
                     A_CH_PRN:      sh_prn [sel*6 +: 6]           <= rx_byte[5:0];
                     A_CODE + 7'd0: sh_code[sel*32 +  0 +: 8]     <= rx_byte;
                     A_CODE + 7'd1: sh_code[sel*32 +  8 +: 8]     <= rx_byte;
@@ -166,12 +186,14 @@ module regs #(
 
     // live registers: all channels copied at every frame end (unwritten ones don't change)
     logic [NCH-1:0]    rst_r  = '1;
+    logic [NCH-1:0]    gal_r  = '0;
     logic [NCH*6-1:0]  prn_r  = '0;
     logic [NCH*32-1:0] code_r = {NCH{32'h1000_0000}};
     logic [NCH*32-1:0] carr_r = {NCH{32'h4000_0000}};
     always_ff @(posedge clk) begin
         if (frame_end) begin
             rst_r  <= sh_rst;
+            gal_r  <= sh_gal;
             prn_r  <= sh_prn;
             code_r <= sh_code;
             carr_r <= sh_carr;
@@ -179,11 +201,69 @@ module regs #(
     end
 
     assign ch_reset      = rst_r;
+    assign ch_gal        = gal_r;
     assign ch_prn        = prn_r;
     assign ch_code_fword = code_r;
     assign ch_carr_fword = carr_r;
     assign ch_slew       = sh_slew;
     assign ch_slew_load  = slew_load_r;
+
+    // ---------------------------------------------------------------- MAX2769 configuration
+    // The word is collected byte by byte; once its last byte (0x0B) has been written, it
+    // goes to rf3w when the frame ends (one 1-clock start pulse).
+    logic [31:0] rf_sh      = '0;
+    logic        rf_pend    = 1'b0;
+    logic        rf_start_r = 1'b0;
+    wire  [1:0]  rf_idx     = 2'(addr - A_RFCFG);
+    wire         rf_wr      = wr && (addr >= A_RFCFG) && (addr <= A_RFCFG + 7'd3);
+
+    always_ff @(posedge clk) begin
+        rf_start_r <= 1'b0;
+        if (rf_wr) begin
+            rf_sh[rf_idx*8 +: 8] <= rx_byte;
+            if (rf_idx == 2'd3) rf_pend <= 1'b1;
+        end else if (frame_end && rf_pend) begin
+            rf_start_r <= 1'b1;
+            rf_pend    <= 1'b0;
+        end
+    end
+
+    assign rf_word  = rf_sh;
+    assign rf_start = rf_start_r;
+
+    // ---------------------------------------------------------------- Galileo code memory
+    // A_CODEMEM frame to the selected channel: byte 0, 1 = first word address (9 bits),
+    // then pairs (E1-C byte, E1-B byte), each pair written as one word, address counting
+    // up. The whole 1023-byte-per-code table is 512 words; the MCU sends it in chunks.
+    // (Hold the channel in reset while loading: the memory is read every chip.)
+    logic [10:0] cm_ptr   = '0;         // byte number in the frame
+    logic [8:0]  cm_addr  = '0;
+    logic [7:0]  cm_c     = '0;
+    logic        cm_we_r  = 1'b0;
+    logic [8:0]  cm_waddr = '0;
+    logic [15:0] cm_wdata = '0;
+
+    always_ff @(posedge clk) begin
+        cm_we_r <= 1'b0;
+        if (rx_first) begin
+            cm_ptr <= '0;
+        end else if (wr && addr == A_CODEMEM) begin
+            if (cm_ptr != '1) cm_ptr <= cm_ptr + 1'b1;
+            if (cm_ptr == 0)         cm_addr[7:0] <= rx_byte;
+            else if (cm_ptr == 1)    cm_addr[8]   <= rx_byte[0];
+            else if (!cm_ptr[0])     cm_c         <= rx_byte;        // even: E1-C byte
+            else begin                                               // odd: E1-B byte, write
+                cm_we_r  <= sel_ok;
+                cm_waddr <= cm_addr;
+                cm_wdata <= {cm_c, rx_byte};
+                cm_addr  <= cm_addr + 1'b1;
+            end
+        end
+    end
+
+    assign code_we    = cm_we_r ? ({{(NCH-1){1'b0}}, 1'b1} << sel) : '0;
+    assign code_waddr = cm_waddr;
+    assign code_wdata = cm_wdata;
 
     // ---------------------------------------------------------------- dumps
     logic [NCH*8-1:0] dump_cnt = '0;
@@ -206,17 +286,19 @@ module regs #(
     wire [19:0] s_ie = ie[sel*20 +: 20], s_qe = qe[sel*20 +: 20];
     wire [19:0] s_ip = ip[sel*20 +: 20], s_qp = qp[sel*20 +: 20];
     wire [19:0] s_il = il[sel*20 +: 20], s_ql = ql[sel*20 +: 20];
-    wire [151:0] results_live = sel_ok ? {dump_cnt[sel*8 +: 8],
+    wire [19:0] s_ipd = ipd[sel*20 +: 20], s_qpd = qpd[sel*20 +: 20];
+    wire [RES_BYTES*8-1:0] results_live = sel_ok ? {{{4{s_qpd[19]}}, s_qpd}, {{4{s_ipd[19]}}, s_ipd},
+                                          dump_cnt[sel*8 +: 8],
                                           {{4{s_ql[19]}}, s_ql}, {{4{s_il[19]}}, s_il},
                                           {{4{s_qp[19]}}, s_qp}, {{4{s_ip[19]}}, s_ip},
                                           {{4{s_qe[19]}}, s_qe}, {{4{s_ie[19]}}, s_ie}}
                                        : '0;
 
-    logic [151:0] snap = '0;
+    logic [RES_BYTES*8-1:0] snap = '0;
     always_ff @(posedge clk)
         if (rx_first) snap <= results_live;       // freeze everything when a frame starts
 
-    wire [151:0] results = rx_first ? results_live : snap;
+    wire [RES_BYTES*8-1:0] results = rx_first ? results_live : snap;
     wire [4:0]   res_idx = 5'(rd_addr - A_RESULTS);
 
     // ---------------------------------------------------------------- results (all channels)
@@ -224,7 +306,9 @@ module regs #(
     logic [ALL_BYTES*8-1:0] all_live;
     always_comb
         for (int i = 0; i < NCH; i++)
-            all_live[i*RES_BYTES*8 +: RES_BYTES*8] = {dump_cnt[i*8 +: 8],
+            all_live[i*RES_BYTES*8 +: RES_BYTES*8] = {
+                {{4{qpd[i*20+19]}}, qpd[i*20 +: 20]}, {{4{ipd[i*20+19]}}, ipd[i*20 +: 20]},
+                dump_cnt[i*8 +: 8],
                 {{4{ql[i*20+19]}}, ql[i*20 +: 20]}, {{4{il[i*20+19]}}, il[i*20 +: 20]},
                 {{4{qp[i*20+19]}}, qp[i*20 +: 20]}, {{4{ip[i*20+19]}}, ip[i*20 +: 20]},
                 {{4{qe[i*20+19]}}, qe[i*20 +: 20]}, {{4{ie[i*20+19]}}, ie[i*20 +: 20]}};
@@ -248,7 +332,7 @@ module regs #(
     // On meas_tick, every channel's code position is copied on the same clock edge.
     // Byte k of the block is meas[k*8 +: 8]; multi-byte values little-endian.
     //   0         tick count
-    //   1+5i, 2+5i  chip index (10 bits)
+    //   1+5i, 2+5i  chip index (12 bits: 0..1022 GPS, 0..4091 Galileo)
     //   3+5i, 4+5i  code NCO phase (top 16 bits)
     //   5+5i        dump count at the tick
     logic [7:0]              tick_cnt = '0;
@@ -259,7 +343,7 @@ module regs #(
             tick_cnt   <= tick_cnt + 1'b1;
             meas[7:0]  <= tick_cnt + 1'b1;
             for (int i = 0; i < NCH; i++) begin
-                meas[(1 + 5*i)*8 +: 16] <= {6'b0, chip_idx[i*10 +: 10]};
+                meas[(1 + 5*i)*8 +: 16] <= {4'b0, chip_idx[i*12 +: 12]};
                 meas[(3 + 5*i)*8 +: 16] <= code_phase[i*16 +: 16];
                 // + dump[i]: if this channel dumps on the same clock, chip_idx is already 0
                 // but dump_cnt only goes up next clock, so add it here to keep them consistent
@@ -278,7 +362,7 @@ module regs #(
 
     // ---------------------------------------------------------------- read mux
     always_comb begin
-        if (rd_addr >= A_RESULTS && rd_addr <= A_DUMPCNT) begin
+        if (rd_addr >= A_RESULTS && rd_addr <= A_RES_END) begin
             tx_byte = results[res_idx*8 +: 8];               // byte number res_idx
         end else if (rd_addr >= A_MEAS && rd_addr <= A_MEAS_END) begin
             tx_byte = meas_rd[meas_idx*8 +: 8];
@@ -287,7 +371,7 @@ module regs #(
         end else begin
             case (rd_addr)
                 A_ID:        tx_byte = 8'h5A;
-                A_STATUS:    tx_byte = {6'b0, cap_busy, ld};
+                A_STATUS:    tx_byte = {5'b0, rf_busy, cap_busy, ld};
                 A_CAPDATA:   tx_byte = cap_rdata;
                 A_DUMPFLAGS: tx_byte = 8'(dump_flags);
                 A_NCH:       tx_byte = 8'(NCH);

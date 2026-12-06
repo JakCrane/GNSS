@@ -76,6 +76,7 @@ unsafe impl Send for SendFpga {}
 pub struct Banner {
     pub flash: &'static str,
     pub boot: &'static str,
+    pub rf: &'static str,
 }
 
 struct Search {
@@ -240,6 +241,7 @@ pub async fn run(fpga: SendFpga, banner: Banner) -> ! {
             Timer::after_millis(100).await;
             usb::send_wait(banner.flash).await;
             usb::send_wait(banner.boot).await;
+            usb::send_wait(banner.rf).await;
             let mut l: String<48> = String::new();
             let _ = write!(l, "nch: {}\r\nauto: {}\r\n", nch_fpga, if auto.on { "on" } else { "off" });
             usb::send_wait(&l).await;
@@ -331,6 +333,16 @@ async fn command(cmd: Cmd, fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut 
                 let _ = auto.cands.insert(0, Candidate { prn, doppler, ratio: 99.0 });
                 auto.cands_at = Some(Instant::now());
             }
+        }
+        Cmd::RfWrite { reg, data } => {
+            let mut l: String<64> = String::new();
+            if !fpga::max2769::safe(reg, data) {
+                let _ = write!(l, "rf: refused reg {} = {:07X} (only CONF1..3, chip kept on)\r\n", reg, data);
+            } else {
+                let ok = fpga.rf_write(reg, data).await.is_ok();
+                let _ = write!(l, "rf: reg {} = {:07X} {}\r\n", reg, data, if ok { "ok" } else { "FAILED" });
+            }
+            usb::send_wait(&l).await;
         }
         Cmd::SetChannel { ch, prn, doppler } => {
             auto_off(chans, auto).await;
