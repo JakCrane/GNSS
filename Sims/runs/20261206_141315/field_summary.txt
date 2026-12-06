@@ -1,0 +1,27 @@
+======== RUN 1: /home/jack/Documents/GNSS/Sims/runs/20261206_141315
+ch PRN search |   DLL: |P| start->end held | PLL locked   f start->end (Hz) | data gaps (dll/pll)
+ 0  13   32.8 |       898 ->     969   NO |        88%   -2435.4-> -3023.1 | 1261/300020 / 0/180000
+ 1  25   59.5 |       880 ->     755   NO |         0%    -655.0->  -552.7 | 1009/300010 / 0/179990
+ 2  29   49.0 |      6949 ->    6216  yes |       100%   +2359.8-> +2270.4 | 756/300010 / 0/179990
+ 3  12   28.8 |      8684 ->    5905  yes |       100%   -2984.2-> -3020.8 | 504/300010 / 0/179990
+ 4  11   23.2 |      3559 ->    4127  yes |       100%    +238.0->  +119.8 | 253/300000 / 0/179990
+
+ch0  PLL: locked (cos2phi > 0.6) 0% of the time after the FLL stage; loop frequency +24.62 -> -753.98 Hz (200 ms averages)
+ch0  frames: 0 subframes passed parity
+ch1  PLL: locked (cos2phi > 0.6) 0% of the time after the FLL stage; loop frequency -34.99 -> -1688.03 Hz (200 ms averages)
+ch1  frames: 0 subframes passed parity
+ch2  PLL: locked (cos2phi > 0.6) 100% of the time after the FLL stage; loop frequency -4.50 -> +118.57 Hz (200 ms averages)
+ch2  C/N0 estimate while locked: 43.4 dB-Hz
+ch2  frames: 49 subframes passed parity
+ch3  PLL: locked (cos2phi > 0.6) 100% of the time after the FLL stage; loop frequency -9.12 -> +38.07 Hz (200 ms averages)
+ch3  C/N0 estimate while locked: 43.7 dB-Hz
+ch3  frames: 48 subframes passed parity
+ch4  PLL: locked (cos2phi > 0.6) 100% of the time after the FLL stage; loop frequency +1.79 -> +175.94 Hz (200 ms averages)
+ch4  C/N0 estimate while locked: 41.4 dB-Hz
+ch4  frames: 49 subframes passed parity
+ch2  subframe IDs [4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2]  <-- 1,2,3 in a row: ephemeris available
+ch2  GPS time of last subframe: Sun 14:19:12
+ch3  subframe IDs [5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2]  <-- 1,2,3 in a row: ephemeris available
+ch3  GPS time of last subframe: Sun 14:19:12
+ch4  subframe IDs [4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2]  <-- 1,2,3 in a row: ephemeris available
+ch4  GPS time of last subframe: Sun 14:19:12
