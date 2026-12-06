@@ -89,6 +89,7 @@ async fn main(spawner: Spawner) {
     let mut next_meas = Instant::now();          // when to next poll the measurement latch
     let mut last_tick: Option<u8> = None;        // tick count of the last snapshot sent
     let mut next_pass = Instant::now();          // earliest start of the next tracking pass
+    let mut search: Option<Search> = None;       // code-phase search in progress (one channel)
 
     loop {
         // holds the main loop up until the terminal opens the port
@@ -105,8 +106,9 @@ async fn main(spawner: Spawner) {
             usb::send_wait(&l).await;
         }
 
-        while usb::connected() {     
-            let tracking = chans.iter().any(|c| c.trk.is_some());
+        while usb::connected() {
+            // A running search needs the per-dump passes too.
+            let tracking = chans.iter().any(|c| c.trk.is_some()) || search.is_some();
             // Tracking: wake on the FPGA's IRQ line (some channel has an unread dump).
             // Otherwise: a status line from channel 0 every 100 ms, as before.
             // Passes are paced to at most one per PASS_MIN_US: each pass reads every channel,
@@ -123,6 +125,7 @@ async fn main(spawner: Spawner) {
                 Either::First(Cmd::SetChannel { ch, prn, doppler }) => {
                     let Some(c) = chans.get_mut(ch as usize) else { continue };
                     c.trk = None;                                 // back to open loop
+                    if search.as_ref().map(|s| s.ch) == Some(ch) { search = None; }   // re-pointed mid-search
                     c.prn = prn;
                     c.doppler = doppler;
                     let _ = fpga.select(ch).await;
@@ -134,6 +137,7 @@ async fn main(spawner: Spawner) {
                 Either::First(Cmd::Capture) => dump_capture(&mut fpga).await,
                 Either::First(Cmd::Track { ch, pll }) => {
                     let Some(c) = chans.get_mut(ch as usize) else { continue };
+                    if search.as_ref().map(|s| s.ch) == Some(ch) { search = None; }   // tracking takes over
                     let mut t = fpga::Tracker::new(c.doppler, pll);
                     t.csign = csign;
                     c.trk = Some(t);
@@ -147,17 +151,15 @@ async fn main(spawner: Spawner) {
                 Either::First(Cmd::Search { ch }) => {
                     let Some(c) = chans.get_mut(ch as usize) else { continue };
                     c.trk = None;
-                    // Blocks for ~10 s: other tracking channels coast on their last NCO words.
-                    let _ = fpga.select(ch).await;
-                    let mut l: String<96> = String::new();
-                    match fpga.code_search(2).await {
-                        Ok((k, peak, mean)) => {
-                            let _ = write!(l, "search: n={} step {} peak {} mean {} ratio {:.1}\r\n",
-                                           ch, k, peak, mean, peak as f64 / mean.max(1) as f64);
-                        }
-                        Err(_) => { let _ = write!(l, "search: n={} spi error\r\n", ch); }
+                    // Doesn't block: the tracking pass steps the search one dump at a time
+                    // (see Search), so the other channels keep tracking meanwhile. The
+                    // "search:" line goes out when it finishes (~6 s).
+                    if let Some(old) = search.take() {
+                        let mut l: String<48> = String::new();
+                        let _ = write!(l, "search: n={} aborted\r\n", old.ch);
+                        usb::send_wait(&l).await;
                     }
-                    usb::send_wait(&l).await;
+                    search = Some(Search::new(ch));
                 }
                 Either::First(Cmd::FlipCarrierSign) => {
                     csign = -csign;
@@ -200,6 +202,29 @@ async fn main(spawner: Spawner) {
                     let mut all = [0u8; fpga::RESULTS_BYTES * NCH];
                     if fpga.read_all_results(&mut all).await.is_err() { continue; }
                     tm.rd = tm.rd.max(t.elapsed().as_micros());
+
+                    // Advance the code-phase search (if any) by this pass's dump.
+                    let mut search_done = None;
+                    if let Some(s) = search.as_mut() {
+                        let i = s.ch as usize;
+                        let cor = fpga::Correlators::parse(&all[i * fpga::RESULTS_BYTES..(i + 1) * fpga::RESULTS_BYTES]);
+                        if let Some((samples, done)) = s.step(&cor) {
+                            let _ = fpga.select(s.ch).await;
+                            let _ = fpga.slew(samples).await;
+                            if done {
+                                search_done = Some(s.result());
+                            } else if let Ok(n) = fpga.dump_count().await {
+                                s.slewed_at = n;                  // dump n+1 straddles the slew
+                            }
+                        }
+                    }
+                    if let Some((ch, k, peak, mean)) = search_done {
+                        search = None;
+                        let mut l: String<96> = String::new();
+                        let _ = write!(l, "search: n={} step {} peak {} mean {} ratio {:.1}\r\n",
+                                       ch, k, peak, mean, peak as f64 / mean.max(1) as f64);
+                        usb::send_wait(&l).await;
+                    }
 
                     let mut nco = [0u8; 1 + 8 * NCH];        // [mask, code/carr words per channel]
                     for (i, c) in chans.iter_mut().enumerate() {
@@ -291,6 +316,61 @@ struct Timing {
 /// of 1 ms stream at ~115 kB/s of hex, which the USB link carries without dropping lines.
 const STREAM_REC: usize = 7;
 const STREAM_BYTES: usize = 10 * STREAM_REC;
+
+/// Code-phase search on one channel, stepped by the tracking pass one dump at a time so the
+/// other channels keep tracking. Same search as Fpga::code_search: slew the code half a chip,
+/// skip the dump that straddled the slew, add up |P|^2 over SEARCH_DWELL dumps; 2046 steps
+/// go once round the code period, then slew forward to the strongest step.
+const SEARCH_STEP: u16 = 8;                      // samples: half a chip
+const SEARCH_N: u16 = 16368 / SEARCH_STEP;       // 2046 steps = one full code period
+const SEARCH_DWELL: u8 = 2;                      // dumps summed per step
+
+struct Search {
+    ch: u8,
+    k: u16,              // current step (0 = not started)
+    slewed_at: u8,       // channel's dump count just after the last slew
+    last: Option<u8>,    // dump count last looked at
+    n: u8,               // dumps summed so far in this step
+    p: u64,              // |P|^2 summed in this step
+    best: (u16, u64),    // strongest step and its power
+    total: u64,          // sum over all steps (for the mean)
+}
+
+impl Search {
+    fn new(ch: u8) -> Self {
+        Self { ch, k: 0, slewed_at: 0, last: None, n: 0, p: 0, best: (0, 0), total: 0 }
+    }
+
+    /// Feed the channel's latest results. Returns Some((samples, done)) when the caller must
+    /// slew the code by `samples` (and, unless done, set `slewed_at` from the dump count).
+    fn step(&mut self, c: &fpga::Correlators) -> Option<(u16, bool)> {
+        if self.k == 0 {
+            self.k = 1;
+            return Some((SEARCH_STEP, false));
+        }
+        if self.last == Some(c.dumps) { return None; }        // no new dump on this channel
+        self.last = Some(c.dumps);
+        if c.dumps.wrapping_sub(self.slewed_at) < 2 { return None; }   // straddled the slew
+        self.p += (c.ip as i64 * c.ip as i64 + c.qp as i64 * c.qp as i64) as u64;
+        self.n += 1;
+        if self.n < SEARCH_DWELL { return None; }
+        self.total += self.p;
+        if self.p > self.best.1 { self.best = (self.k, self.p); }
+        self.p = 0;
+        self.n = 0;
+        if self.k == SEARCH_N {
+            // N steps took us a full period round, back to the start: slew on to the best one
+            return Some((self.best.0 * SEARCH_STEP, true));
+        }
+        self.k += 1;
+        Some((SEARCH_STEP, false))
+    }
+
+    /// (channel, best step, peak power, mean power)
+    fn result(&self) -> (u8, u16, u64, u64) {
+        (self.ch, self.best.0, self.best.1, self.total / SEARCH_N as u64)
+    }
+}
 
 /// Everything the main loop keeps per FPGA channel.
 struct Chan {

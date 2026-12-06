@@ -45,8 +45,8 @@ Usage:
 Default (field run): python3 track.py
     = capture, acquire, up to one satellite per board channel (8) searched +
       tracked, 5 min DLL-only recording, then live DLL+PLL on all of them until Ctrl-C.
-    Each code search takes ~6 s and the channels already tracking coast meanwhile,
-    so filling 8 channels takes ~50 s.
+    Each code search takes ~6 s; the channels already tracking keep tracking
+    meanwhile, so filling 8 channels takes ~50 s.
     If the PLL runs away:  python3 track.py --dll-secs 10 --flip-csign
 """
 import argparse
@@ -63,7 +63,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from acquire import (FS, F_IF, SAMPLES_PER_MS, CODE_LEN, DOPPLER_MAX,   # noqa: E402
                      DOPPLER_STEP, THRESHOLD, ca_code, load, acquire)
 
-SEARCH_TIMEOUT = 60      # s; a full search takes ~10 s
+SEARCH_TIMEOUT = 60      # s; a full search takes ~6 s
 SEARCH_MIN_RATIO = 8.0   # noise alone gives ~4-5
 
 # Status line, channel-tagged:
@@ -418,7 +418,7 @@ def point(s, log, ch: int, prn: int, doppler: float) -> bool:
 def search(s, log, ch: int):
     """Code-phase search on one channel. Returns (ratio, raw line) or (None, None)."""
     s.write(f"srch {ch}\r\n".encode())
-    print(f"  searching code phase on ch{ch} (~10 s; other channels coast meanwhile)...")
+    print(f"  searching code phase on ch{ch} (~6 s; other channels keep tracking)...")
     line = wait_for(s, log, "search:", SEARCH_TIMEOUT)
     if line is None:
         return None, None
