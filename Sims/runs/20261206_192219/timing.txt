@@ -1,0 +1,6 @@
+     1.0  loop: pass max 447 us | read all 415 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     2.0  loop: pass max 443 us | read all 411 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     3.0  loop: pass max 444 us | read all 411 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     4.0  loop: pass max 446 us | read all 411 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     5.0  loop: pass max 445 us | read all 411 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
+     6.0  loop: pass max 444 us | read all 411 nco all 0 | per ch: upd 0 out 0 us | dropped 0 usb_err 0 cleared 0
