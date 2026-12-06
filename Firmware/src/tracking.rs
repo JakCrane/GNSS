@@ -75,7 +75,7 @@ const GAL_PERIOD_SAMPLES: u32 = 4092 * 16;
 const GAL_STEP: u16 = 2;                          // samples: 1/8 chip
 const GAL_WIN: f64 = 12.0;                        // chips either side
 const GAL_DWELL: u8 = 2;
-const GAL_MIN_RATIO: f64 = 4.0;                   // window peak / window mean
+const GAL_MIN_RATIO: f64 = 6.0;                   // window peak / mean (noise alone reached 3.9 on the bench)
 const GAL_LOST_WINDOW: u32 = 250;                 // dumps per C/N0 window (1 s)
 const GAL_REF_MAX_AGE: Duration = Duration::from_secs(400);
 const CHIPS_PER_S: f64 = 1.023e6;
@@ -245,10 +245,12 @@ struct Latch {
     at: Instant,
 }
 
+/// Capture states; `gal` = the id of the Galileo reference started with this capture
+/// (0 = none): the nav task searches Galileo only in a capture that has one.
 enum Cap {
     Idle,
-    Started(Instant),
-    Reading { buf: &'static mut [u8; CAPTURE_BYTES], off: usize },
+    Started(Instant, u32),
+    Reading { buf: &'static mut [u8; CAPTURE_BYTES], off: usize, gal: u32 },
     Waiting(Instant),
 }
 
@@ -273,7 +275,7 @@ impl Auto {
         Self { on, cands: Candidates::new(), cands_at: None, cap: Cap::Idle, last_acq: None, retry_after: [None; 33], force: 0,
                gcands: heapless::Vec::new(), gal_retry: [None; 37], gref: None, next_id: 1, latch: None }
     }
-    fn capturing(&self) -> bool { matches!(self.cap, Cap::Started(_) | Cap::Reading { .. }) }
+    fn capturing(&self) -> bool { matches!(self.cap, Cap::Started(..) | Cap::Reading { .. }) }
 }
 
 /// Worst-case times (us) since the last report.
@@ -786,6 +788,7 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                 // with Galileo: the free channel becomes the capture's timing reference
                 // (exactly 1.023 Mchip/s, released just before the capture starts)
                 let mut started = false;
+                let mut gal = 0;
                 if gal_on && auto.gref.is_none() && auto.gcands.is_empty() {
                     let _ = fpga.select(rch as u8).await;
                     if fpga.set_channel(0, 0.0, true, true).await.is_ok() {
@@ -797,22 +800,23 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                             chans[rch].prn = 0;
                             auto.gref = Some(GalRef { ch: rch, id, delta, t_cap: now, done: false });
                             started = true;
+                            gal = id;
                         }
                     }
                 }
                 if !started { started = fpga.capture_start().await.is_ok(); }
                 if started {
-                    next = Some(Cap::Started(now));
+                    next = Some(Cap::Started(now, gal));
                     auto.last_acq = Some(now);
                 }
             }
         }
-        Cap::Started(t0) => {
+        Cap::Started(t0, gal) => {
             match fpga.capture_busy().await {
                 Ok(false) => {
                     // (None: nav still holds the previous capture; try again next time)
                     if let Some(buf) = CAPTURE.begin_fill() {
-                        next = Some(Cap::Reading { buf, off: 0 });
+                        next = Some(Cap::Reading { buf, off: 0, gal: *gal });
                     }
                 }
                 _ if now - *t0 > Duration::from_millis(200) => {
@@ -828,7 +832,7 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                 _ => {}
             }
         }
-        Cap::Reading { buf, off } => {
+        Cap::Reading { buf, off, gal } => {
             let n = if busy { CAP_CHUNK_BUSY } else { CAP_CHUNK_IDLE };
             let end = (*off + n).min(CAPTURE_BYTES);
             if fpga.capture_read(&mut buf[*off..end]).await.is_ok() {
@@ -840,8 +844,8 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                     if c.gal { gal_exclude |= 1 << c.prn; }
                     else if (1..=32).contains(&c.prn) { exclude |= 1 << (c.prn - 1); }
                 }
-                // a reference started with this capture: ask for the Galileo search too
-                let gal_id = auto.gref.filter(|r| !r.done && now - r.t_cap < Duration::from_secs(2)).map_or(0, |r| r.id);
+                // a reference started with this capture (and still running): search Galileo too
+                let gal_id = if auto.gref.is_some_and(|r| r.id == *gal && !r.done) { *gal } else { 0 };
                 CAPTURE.finish_fill(exclude, gal_exclude, gal_id);
                 next = Some(Cap::Waiting(now));
             }
