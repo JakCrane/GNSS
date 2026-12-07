@@ -119,25 +119,25 @@ def main():
                     if item.startswith("OFF"):
                         continue
                     try:
-                        prn, cn0, frames, eph = item.split(":")
+                        prn, sat_cn0, frames, eph = item.split(":")
                         ok, bad = (int(x) for x in frames.split("/"))
                         prn, eph = int(prn), eph == "1"
                     except ValueError:
                         continue
                     seen.add(prn)
                     try:
-                        bds_cn0_by_prn[prn] = float(cn0)
+                        bds_cn0_by_prn[prn] = float(sat_cn0)
                     except ValueError:
                         pass
                     old_ok, old_eph = bds_state.get(prn, (0, False))
                     if prn not in bds_state:
-                        print(f"[{stamp}] C{prn:02d}: tracking at {cn0} dB-Hz")
+                        print(f"[{stamp}] C{prn:02d}: tracking at {sat_cn0} dB-Hz")
                     if ok > old_ok and old_ok == 0:
                         print(f"[{stamp}] C{prn:02d}: first navigation frame decoded ({bad} failed before it)")
                     if eph and not old_eph:
                         print(f"[{stamp}] C{prn:02d}: ephemeris decoded - can join the fix")
                     if bad > 0 and ok == 0 and bad % 5 == 0 and (prn, bad) not in warned:
-                        print(f"[{stamp}] C{prn:02d}: {bad} frames failed to decode so far (C/N0 {cn0})")
+                        print(f"[{stamp}] C{prn:02d}: {bad} frames failed to decode so far (C/N0 {sat_cn0})")
                         warned.add((prn, bad))
                     bds_state[prn] = (ok, eph)
                 for prn in [p for p in bds_state if p not in seen]:
