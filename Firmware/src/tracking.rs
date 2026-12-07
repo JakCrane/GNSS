@@ -1005,11 +1005,16 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
             let free = chans.iter().position(|c| c.idle());
             let due = auto.last_acq.is_none_or(|t| now - t >= REACQ_AFTER);
             // BeiDou recheck first: hinted satellites, in a fresh capture, while the hints
-            // are young (needs a latch tick to time-stamp the capture)
-            let recheck = bds_on && !auto.bds_hints.is_empty() && auto.latch.is_some() && free.is_some()
-                && CAPTURE.is_free();
+            // are young (needs a latch tick to time-stamp the capture). While one is wanted no
+            // ordinary capture starts: nav says ACQ_DONE after the GPS stage but holds the
+            // buffer through the minutes-long Galileo/BeiDou stages, and an ordinary capture
+            // kept retrying meanwhile always took the buffer the moment it was freed - so the
+            // recheck never ran and the hints expired.
+            let recheck = bds_on && !auto.bds_hints.is_empty() && auto.latch.is_some() && free.is_some();
             if recheck {
-                if fpga.capture_start().await.is_ok() { next = Some(Cap::Started(now, 0, true)); }
+                if CAPTURE.is_free() && fpga.capture_start().await.is_ok() {
+                    next = Some(Cap::Started(now, 0, true));
+                }
             } else if let (Some(rch), true, true) = (free, auto.cands.is_empty(), due) {
                 // with Galileo: the free channel becomes the capture's timing reference
                 // (exactly 1.023 Mchip/s, released just before the capture starts)
