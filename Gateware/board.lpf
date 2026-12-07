@@ -9,10 +9,11 @@ LOCATE COMP "mcu_irq" SITE "23"; // output
 IOBUF PORT "mcu_irq" IO_TYPE=LVCMOS33 DRIVE=4 SLEWRATE=SLOW;
 
 LOCATE COMP "mcu_miso" SITE "18"; // output
-IOBUF PORT "mcu_miso" IO_TYPE=LVCMOS33 DRIVE=4 SLEWRATE=SLOW;
+IOBUF PORT "mcu_miso" IO_TYPE=LVCMOS33 DRIVE=8 SLEWRATE=FAST;   // 16 MHz SPI
 
 LOCATE COMP "mcu_sck" SITE "14"; // input
 IOBUF PORT "mcu_sck" IO_TYPE=LVCMOS33;
+FREQUENCY PORT "mcu_sck" 16 MHZ;   // the SPI slave runs on SCK itself (mcu_spi.sv)
 
 LOCATE COMP "mcu_mosi" SITE "19"; // input
 IOBUF PORT "mcu_mosi" IO_TYPE=LVCMOS33;

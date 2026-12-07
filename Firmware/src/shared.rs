@@ -8,6 +8,9 @@
 //!                     GAL_FOUND   each Galileo satellite (with its code phase)
 //!                     GAL_DONE    the Galileo part has finished
 //!                     PRED        satellites predicted from a fix (aiding)
+//!                     BDS_HINT    a BeiDou satellite seen in a (slow) full search: recheck it
+//!                     BDS_FOUND   a BeiDou satellite confirmed in a fresh recheck capture
+//!   tracking -> nav:  BDS_RECHECK the hints a recheck capture is for
 //!
 //! The tracking task never waits on any of these (try_send / try_receive only), so a
 //! busy nav task can't stall the 1 ms loops; at worst a message is dropped.
@@ -66,6 +69,20 @@ pub struct BdsCandidate {
     pub capture: u32,
 }
 pub static BDS_FOUND: Channel<Cs, BdsCandidate, 16> = Channel::new();
+/// A BeiDou satellite seen by the full search of a capture. That search takes minutes,
+/// so by its end the satellite's code and Doppler have moved too far to line it up from
+/// that capture: it is a hint to look again in a fresh capture (a "recheck"), only that
+/// satellite, near that Doppler. `at`: when the capture was taken.
+#[derive(Clone, Copy)]
+pub struct BdsHint {
+    pub prn: u8,
+    pub doppler: f32,
+    pub at: embassy_time::Instant,
+}
+/// Nav -> tracking: hints from full searches.
+pub static BDS_HINT: Channel<Cs, BdsHint, 16> = Channel::new();
+/// Tracking -> nav: the hints to look for in the recheck capture just handed over.
+pub static BDS_RECHECK: Channel<Cs, BdsHint, 8> = Channel::new();
 /// BeiDou on (default) / off (command "bds off").
 pub static BDS_ENABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// Aiding: satellites predicted from the latest fix + ephemerides (GPS and Galileo), with
@@ -89,6 +106,14 @@ pub fn state_name() -> &'static str {
     match STATE.load(Acquire) { ST_ACQ => "ACQ", ST_SRCH => "SRCH", ST_TRK => "TRK", _ => "MAN" }
 }
 
+/// RAM outside the AXI SRAM (which the 16-channel firmware otherwise fills, leaving no
+/// stack): the capture samples and the Galileo FFT's twiddles in SRAM4 (64 KB from
+/// 0x3800_0000, always clocked), CPU access only.
+pub const SRAM4: usize = 0x3800_0000;
+pub const CAPTURE_MEM: usize = SRAM4;
+pub const FFT8K_MEM: usize = SRAM4 + CAPTURE_BYTES;
+const _: () = assert!(CAPTURE_BYTES + core::mem::size_of::<nav::fft::Fft8k>() <= 64 * 1024);
+
 /// The capture buffer, passed between the tasks by an ownership flag:
 /// FREE -> (tracking) FILLING -> READY -> (nav) BUSY -> FREE.
 pub struct CaptureBuf {
@@ -98,7 +123,8 @@ pub struct CaptureBuf {
     gal_id: AtomicU32,                   // 0: no Galileo search; else the capture's id
     bds_exclude: [AtomicU32; 2],
     bds_id: AtomicU32,                   // 0: no BeiDou search; else the capture's id
-    buf: UnsafeCell<[u8; CAPTURE_BYTES]>,
+    recheck: AtomicU8,                   // 1: a BeiDou recheck capture (see BdsHint)
+    buf: UnsafeCell<()>,                 // (the samples live in SRAM4: see CAPTURE_MEM)
 }
 unsafe impl Sync for CaptureBuf {}
 
@@ -112,19 +138,21 @@ impl CaptureBuf {
         Self { state: AtomicU8::new(FREE), exclude: AtomicU32::new(0),
                gal_exclude: [AtomicU32::new(0), AtomicU32::new(0)], gal_id: AtomicU32::new(0),
                bds_exclude: [AtomicU32::new(0), AtomicU32::new(0)], bds_id: AtomicU32::new(0),
-               buf: UnsafeCell::new([0; CAPTURE_BYTES]) }
+               recheck: AtomicU8::new(0), buf: UnsafeCell::new(()) }
     }
 
     /// Tracking: claim the buffer to fill it. None while nav still has the last one.
     #[allow(clippy::mut_from_ref)]
     pub fn begin_fill(&self) -> Option<&mut [u8; CAPTURE_BYTES]> {
         self.state.compare_exchange(FREE, FILLING, AcqRel, Acquire).ok()?;
-        Some(unsafe { &mut *self.buf.get() })
+        Some(unsafe { &mut *(CAPTURE_MEM as *mut [u8; CAPTURE_BYTES]) })
     }
 
     /// Tracking: the buffer is full; hand it to nav. `gal_id` != 0: also search Galileo
     /// (it names the capture; its reference channel lines the satellites up later).
-    pub fn finish_fill(&self, exclude: u32, gal_exclude: u64, gal_id: u32, bds_exclude: u64, bds_id: u32) {
+    /// `recheck`: a BeiDou recheck capture: search only the satellites sent on BDS_RECHECK.
+    pub fn finish_fill(&self, exclude: u32, gal_exclude: u64, gal_id: u32, bds_exclude: u64, bds_id: u32, recheck: bool) {
+        self.recheck.store(recheck as u8, Release);
         self.bds_exclude[0].store(bds_exclude as u32, Release);
         self.bds_exclude[1].store((bds_exclude >> 32) as u32, Release);
         self.bds_id.store(bds_id, Release);
@@ -143,12 +171,18 @@ impl CaptureBuf {
     /// Nav: take a filled buffer: (samples, GPS PRNs to skip, Galileo PRNs to skip, Galileo id).
     pub fn take(&self) -> Option<(&[u8; CAPTURE_BYTES], u32, u64, u32, u64, u32)> {
         self.state.compare_exchange(READY, BUSY, AcqRel, Acquire).ok()?;
-        Some((unsafe { &*self.buf.get() }, self.exclude.load(Acquire),
+        Some((unsafe { &*(CAPTURE_MEM as *const [u8; CAPTURE_BYTES]) }, self.exclude.load(Acquire),
               self.gal_exclude[0].load(Acquire) as u64 | (self.gal_exclude[1].load(Acquire) as u64) << 32,
               self.gal_id.load(Acquire),
               self.bds_exclude[0].load(Acquire) as u64 | (self.bds_exclude[1].load(Acquire) as u64) << 32,
               self.bds_id.load(Acquire)))
     }
+
+    /// Is the buffer free (nav done with the last capture)?
+    pub fn is_free(&self) -> bool { self.state.load(Acquire) == FREE }
+
+    /// Nav, after `take`: is it a BeiDou recheck capture?
+    pub fn is_recheck(&self) -> bool { self.recheck.load(Acquire) != 0 }
 
     /// Nav: done with it.
     pub fn release(&self) {

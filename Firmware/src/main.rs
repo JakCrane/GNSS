@@ -15,18 +15,28 @@
 //!   $PGNSS,GFL,<prn>,<try>,<Hz>                    Galileo false lock (125 Hz off) seen,
 //!                                                  carrier moved (try 1: +125 Hz, 2: -125 Hz)
 //!   $PGNSS,GAL,<prn>:<C/N0>:<pages ok>/<failed>:<Viterbi order>:<eph>,...,OFF<m>   every 10 s
+//!                                                  PG<ok>/<bad>: Galileo page timing (used for
+//!                                                  fixes before any position) agreeing with
+//!                                                  position timing, epochs - <bad> should stay 0
 //!   $PGNSS,HOT,<GPS eph>,<Galileo eph>,<saved week>,<saved TOW>,<position 0/1>   at connect:
 //!                                                  what the hot-start store held at power-up
 //!   $PGNSS,SAVE,<GPS eph>,<Galileo eph>,<OK|FAIL>  hot-start state saved (every 30 s if changed)
 //!   $PGNSS,ASRCH,<prn>,<ratio>,<TRK|FAIL>          a GPS satellite lined up by aiding
 //!   $PGNSS,BACQ,<seconds>,<found>                  BeiDou B1C search of a capture finished
+//!   $PGNSS,BCHK,<prn>,<ratio>,<Doppler>,<OK|MISS>  a BeiDou satellite seen by a (minutes-long)
+//!                                                  full search, looked for again in a fresh
+//!                                                  capture near its Doppler; OK -> lined up
+//!   $PGNSS,BCHKD,<seconds>,<rechecked>,<confirmed> that recheck capture finished
 //!   $PGNSS,BSRCH,<prn>,<ratio>,<TRK|FAIL>          a BeiDou satellite's code window search
 //!   $PGNSS,BDS,<prn>:<C/N0>:<frames ok>/<failed>:<eph>,...,OFF<m>   every 10 s (B-CNAV1 decoding)
 //!   ($PGNSS,HOT gains a last field: BeiDou ephemerides; $GBGSV / $GBGSA: BeiDou satellites)
 //!   $PGNSS,RAW,<GPS week>,<second of week>,<n>     RTK raw epoch (1 Hz, at a whole GPS second),
 //!   $PGNSS,RAWS,<G|E><prn>,<pseudorange m>,<carrier cycles>,<Doppler Hz>,<C/N0>,<lock 0.1 s>
 //!                                                  then n of these; Sims/rinex.py makes RINEX
-//!   $PGNSS,LOOP,<worst pass us>,<burst read us>,<NCO write us>,<dropped lines>  every 10 s
+//!   $PGNSS,LOOP,<worst pass us>,<burst read us>,<NCO write us>,<dropped lines>,<stack never used, bytes>
+//!                                                  every 10 s
+//! At connect: "flash:", "boot:", "rf:", "stack: <free> of <size> bytes never used", and after a
+//! crash "crash: ..." (panic location, or HardFault PC: look it up with addr2line on the ELF).
 //! Any terminal works (USB CDC: baud rate is ignored). The navigation maths lives in the
 //! `nav` crate (host-tested against recorded runs: nav/tests/).
 //!
@@ -47,6 +57,7 @@
 
 mod commands;
 mod config;
+mod diag;
 mod flash;
 mod fpga;
 mod navtask;
@@ -73,14 +84,16 @@ unsafe fn UART4() {
 
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    cortex_m::peripheral::SCB::sys_reset(); // reset rather than hang silently
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    diag::on_panic(info) // record where (reported at the next connect), then reset
 }
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     // Must be first, before any clock or peripheral is touched.
     commands::dfu::jump_if_requested();
+    diag::paint_stack();
+    let crash = diag::take_crash();
 
     // The Cortex-M7's caches are off after reset and nothing else turns them on. Without
     // the instruction cache every fetch waits on flash, which made everything several
@@ -166,6 +179,7 @@ async fn main(spawner: Spawner) {
             Err(fpga::BootErr::DoneTimeout) => "boot: DONE never went high\r\n",
         },
         rf,
+        crash,
     };
 
     // Tracking on the high-priority executor; this (thread-mode) task becomes the nav task.

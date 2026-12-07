@@ -29,6 +29,11 @@ pub const PROMPT_LAG_CHIPS_GAL: f64 = 0.125;
 /// Ticks are ignored for this long after a channel starts (loops settling), ms.
 pub const SETTLE_MS: u64 = 1000;
 const GAL_PERIOD: f64 = 4e-3;
+/// I/NAV page length: pages start on even GST seconds.
+const GAL_PAGE_S: f64 = 2.0;
+/// Largest believable Galileo-GPS range offset (m) in a page-timed fix: really a few
+/// metres to tens of metres (inter-system time offset + receiver biases).
+const GAL_OFFSET_SANE_M: f64 = 1000.0;
 const BDS_PERIOD: f64 = 10e-3;
 /// A last fix used to place Galileo ranges must be this recent.
 const COARSE_MAX_AGE_S: f64 = 30.0;
@@ -99,13 +104,16 @@ struct ChanNav {
     pol: Option<bool>,
     pol_seen: Option<bool>,   // polarity as of the last raw epoch
     pol_tick: u32,            // tick it last changed (the phase restarts there)
+    /// Galileo: dump index (4 ms code period) where the last decoded I/NAV page started.
+    /// Pages start on even GST seconds, so this times the channel without a position.
+    page_k: Option<u64>,
 }
 
 impl ChanNav {
     fn new() -> Self {
         Self { prn: 0, gen: 0, gal: false, active: false, frame: FrameSync::new(), inav: Inav::new(),
                bds: false, bnav: BcNav::new(1),
-               k_first: None, cn0: f32::NAN, pol: None, pol_seen: None, pol_tick: 0 }
+               k_first: None, cn0: f32::NAN, pol: None, pol_seen: None, pol_tick: 0, page_k: None }
     }
 }
 
@@ -153,6 +161,9 @@ pub struct Receiver {
     dirty: bool,
     saved_pos: Option<V3>,
     raw_last: Option<f64>,       // whole second of the last raw epoch
+    /// Page-timed vs position-timed Galileo transmit times, compared whenever both exist:
+    /// (agree, disagree) - a check on page timing for the $PGNSS,GAL line.
+    page_check: (u32, u32),
 }
 
 impl Default for Receiver {
@@ -161,33 +172,62 @@ impl Default for Receiver {
 
 impl Receiver {
     pub fn new() -> Self {
-        Self {
-            ch: core::array::from_fn(|_| ChanNav::new()),
-            coll: core::array::from_fn(|_| EphCollector::default()),
-            eph: [None; 33],
-            gal_words: core::array::from_fn(|_| WordSet::default()),
-            gal_eph: [None; GAL_MAX_PRN + 1],
-            bds_eph: [None; 64],
-            iono: None,
-            leap: DEFAULT_LEAP,
-            week: None,
-            use_iono: true,
-            use_tropo: true,
-            doppler_sign: 1.0,
-            use_galileo: true,
-            use_beidou: true,
-            last_fix: None,
-            last_utc: None,
-            x0: None,
-            subframes: 0,
-            gal_offset: None,
-            bds_offset: None,
-            stored_pos: None,
-            fix_tick: None,
-            dirty: false,
-            saved_pos: None,
-            raw_last: None,
+        let mut r = core::mem::MaybeUninit::<Self>::uninit();
+        // Safety: init_at writes every field (checked by `_init_at_sets_every_field`)
+        unsafe {
+            Self::init_at(r.as_mut_ptr());
+            r.assume_init()
         }
+    }
+
+    /// Build a new Receiver (the same value as `new()`) directly at `p`. A Receiver is
+    /// ~100 KB, more than the firmware's whole stack: `new()` builds the value on the stack
+    /// before moving it, which overflowed it, so the firmware keeps it in a static built here.
+    /// # Safety
+    /// `p` must be valid for writes and aligned. An old value there is overwritten, not dropped.
+    pub unsafe fn init_at(p: *mut Self) {
+        use core::ptr::addr_of_mut as at;
+        unsafe fn fill<T, const N: usize>(a: *mut [T; N], f: impl Fn() -> T) {
+            let e = a as *mut T;
+            for i in 0..N { unsafe { e.add(i).write(f()) } }
+        }
+        unsafe {
+            fill(at!((*p).ch), ChanNav::new);
+            fill(at!((*p).coll), EphCollector::default);
+            fill(at!((*p).eph), || None);
+            fill(at!((*p).gal_words), WordSet::default);
+            fill(at!((*p).gal_eph), || None);
+            fill(at!((*p).bds_eph), || None);
+            at!((*p).iono).write(None);
+            at!((*p).leap).write(DEFAULT_LEAP);
+            at!((*p).week).write(None);
+            at!((*p).use_iono).write(true);
+            at!((*p).use_tropo).write(true);
+            at!((*p).doppler_sign).write(1.0);
+            at!((*p).use_galileo).write(true);
+            at!((*p).use_beidou).write(true);
+            at!((*p).last_fix).write(None);
+            at!((*p).last_utc).write(None);
+            at!((*p).x0).write(None);
+            at!((*p).subframes).write(0);
+            at!((*p).gal_offset).write(None);
+            at!((*p).bds_offset).write(None);
+            at!((*p).stored_pos).write(None);
+            at!((*p).fix_tick).write(None);
+            at!((*p).dirty).write(false);
+            at!((*p).saved_pos).write(None);
+            at!((*p).raw_last).write(None);
+            at!((*p).page_check).write((0, 0));
+        }
+    }
+
+    /// Fails to compile when a field is added to Receiver: add it to `init_at` too.
+    #[allow(dead_code)]
+    fn _init_at_sets_every_field(r: Self) {
+        let Self { ch: _, coll: _, eph: _, gal_words: _, gal_eph: _, bds_eph: _, iono: _, leap: _,
+                   week: _, use_iono: _, use_tropo: _, doppler_sign: _, use_galileo: _, use_beidou: _,
+                   last_fix: _, last_utc: _, x0: _, subframes: _, gal_offset: _, bds_offset: _,
+                   stored_pos: _, fix_tick: _, dirty: _, saved_pos: _, raw_last: _, page_check: _ } = r;
     }
 
     /// A channel started tracking (`gal`: Galileo E1, `bds`: BeiDou B1C, else GPS L1 C/A).
@@ -286,6 +326,7 @@ impl Receiver {
         let prn = c.prn as usize;
         if let Some(w) = c.inav.push(k, soft) {
             c.pol = Some(w.pol < 0);
+            c.page_k = Some(w.k);
             if prn <= GAL_MAX_PRN {
                 if let Some(e) = self.gal_words[prn].add(prn as u8, &w.data) {
                     if self.gal_eph[prn].is_none_or(|o| o.iodc != e.iodc || o.toe != e.toe) { self.dirty = true; }
@@ -360,6 +401,20 @@ impl Receiver {
         n * GAL_PERIOD + tau
     }
 
+    /// Galileo transmit time (satellite clock) for a latch reading from the channel's own
+    /// I/NAV page timing, no position needed: the page that started at dump `page_k` began
+    /// on an even GST second (GST runs with GPS time), so the reading is that second plus
+    /// 4 ms per dump since plus the code phase. Which even second: the one that puts it
+    /// nearest `t_ref`, any GPS satellite's transmit time (all are within ~40 ms).
+    pub fn t_raw_gal_paged(page_k: u64, m: &MeasCh, t_ref: f64) -> f64 {
+        let tau = (m.chip as f64 + m.phase as f64 / 65536.0 - PROMPT_LAG_CHIPS_GAL) / CHIP_RATE;
+        let x = (m.k as f64 - page_k as f64) * GAL_PERIOD + tau;      // time since the page start
+        x + GAL_PAGE_S * libm::round((t_ref - x) / GAL_PAGE_S)
+    }
+
+    /// Page-timed vs position-timed Galileo times: (agreed, disagreed) so far.
+    pub fn page_check(&self) -> (u32, u32) { self.page_check }
+
     /// A latch tick: solve if enough usable channels. Updates the last fix / UTC.
     pub fn on_meas(&mut self, m: &MeasEpoch) -> Option<Fix> {
         let mut gps: [Option<Obs>; NCH] = [None; NCH];
@@ -412,18 +467,46 @@ impl Receiver {
         };
         let mut all = gps;
         let mut na = n;
-        if let (true, Some((x, t_rx))) = (self.use_galileo, coarse) {
+        // Galileo: timed from the coarse position + time when there is one. Before any
+        // position (no fix yet, nothing saved), from the channel's I/NAV page timing and
+        // one GPS satellite's time instead - so e.g. 3 GPS + 3 Galileo fix from cold.
+        let t_ref = if n > 0 { gps[0].map(|o| o.t_raw) } else { None };
+        let mut paged = false;
+        let mut check = (0u32, 0u32);
+        if self.use_galileo && (coarse.is_some() || t_ref.is_some()) {
             for (i, mc) in m.ch.iter().enumerate() {
                 let Some(mc) = mc else { continue };
                 let c = &self.ch[i];
                 if !c.active || !c.gal || c.gen != mc.gen || na >= NCH { continue; }
                 let Some(Some(eph)) = self.gal_eph.get(c.prn as usize) else { continue };
-                if eph.health != 0 || libm::fabs(eph.age(t_rx)) > 4.0 * 3600.0 { continue; }
-                let t = Self::t_raw_gal(eph, mc, x, t_rx);
+                let t_page = match (c.page_k, t_ref) {
+                    (Some(pk), Some(tr)) if mc.k >= pk => Some(Self::t_raw_gal_paged(pk, mc, tr)),
+                    _ => None,
+                };
+                let t = match coarse {
+                    Some((x, t_rx)) => {
+                        if eph.health != 0 || libm::fabs(eph.age(t_rx)) > 4.0 * 3600.0 { continue; }
+                        let t = Self::t_raw_gal(eph, mc, x, t_rx);
+                        if let Some(tp) = t_page {
+                            if libm::fabs(tp - t) < 1e-6 { check.0 += 1; } else { check.1 += 1; }
+                        }
+                        t
+                    }
+                    None => {
+                        let Some(tp) = t_page else { continue };
+                        if eph.health != 0 || libm::fabs(eph.age(tp)) > 4.0 * 3600.0 { continue; }
+                        // a sanity bound: a GPS and a Galileo transmit time differ by < 50 ms
+                        if libm::fabs(tp - t_ref.unwrap()) > 0.05 { continue; }
+                        paged = true;
+                        tp
+                    }
+                };
                 all[na] = Some(Obs { prn: c.prn, eph, t_raw: t, doppler: mc.doppler * self.doppler_sign, gal: true, bds: false });
                 na += 1;
             }
         }
+        self.page_check.0 = self.page_check.0.saturating_add(check.0);
+        self.page_check.1 = self.page_check.1.saturating_add(check.1);
         if let (true, Some((x, t_rx))) = (self.use_beidou, coarse) {
             for (i, mc) in m.ch.iter().enumerate() {
                 let Some(mc) = mc else { continue };
@@ -440,9 +523,13 @@ impl Receiver {
         // 3. everything together (GPS-only when no Galileo range was added)
         let fix = if na > n {
             let list: [Obs; NCH] = core::array::from_fn(|i| all[i].unwrap_or(all[0].unwrap()));
-            let o = SolveOpts { x0: coarse.map(|c| c.0).or(opts.x0), gal_prior: self.gal_offset,
+            // page-timed Galileo: no offset prior, so that a timing error would show as an
+            // impossible offset (a whole 4 ms period is 1200 km) instead of a wrong position
+            let o = SolveOpts { x0: coarse.map(|c| c.0).or(opts.x0),
+                                gal_prior: if paged { None } else { self.gal_offset },
                                 bds_prior: self.bds_offset, ..opts };
-            let f = solve(&list[..na], &o);
+            let f = solve(&list[..na], &o)
+                .filter(|f| !paged || f.n_gal == 0 || libm::fabs(f.gal_offset_m) < GAL_OFFSET_SANE_M);
             // learn the offsets where the fix over-determines them (>= 6 ranges, or 2+ of the system)
             if let Some(f) = f.as_ref() {
                 if f.n_bds > 0 && (f.n_used >= 6 || f.n_bds >= 2) {
@@ -451,7 +538,7 @@ impl Receiver {
                         None => f.bds_offset_m,
                     });
                 }
-                if f.n_gal > 0 && (f.n_used >= 6 || f.n_gal >= 2) {
+                if f.n_gal > 0 && !paged && (f.n_used >= 6 || f.n_gal >= 2) {
                     self.gal_offset = Some(match self.gal_offset {
                         Some(g) => g + 0.1 * (f.gal_offset_m - g),
                         None => f.gal_offset_m,

@@ -30,7 +30,7 @@ use crate::fpga::{self, Correlators, Fpga, Tracker};
 use crate::shared::*;
 use crate::usb;
 
-pub const NCH: usize = 8;      // must match the bitstream ("nch:" on connect)
+pub const NCH: usize = 16;     // must match the bitstream ("nch:" on connect)
 const _: () = assert!(NCH <= fpga::MAX_CH && NCH == nav::consts::NCH);
 const MEAS_BYTES: usize = 1 + 5 * NCH;   // must match regs.sv
 const CARR_BYTES: usize = 1 + 5 * NCH;   // carrier latch (regs.sv A_CARRMEAS)
@@ -107,6 +107,9 @@ const PRED_MAX_AGE_TICKS: u32 = 600;
 const BDS_PERIOD_SAMPLES: u32 = 10230 * 16;
 const BDS_MIN_RATIO: f64 = 5.0;
 const BDS_LOST_WINDOW: u32 = 100;
+/// A BeiDou hint older than this isn't rechecked (its Doppler may have drifted too far
+/// for the narrow search: up to ~1 Hz/s, see navtask BDS_DRIFT_HZ_PER_S).
+const BDS_HINT_MAX_AGE: Duration = Duration::from_secs(600);
 const BDS_WORDS: u16 = nav::bds::IMAGE_WORDS as u16;
 const L1_HZ: f64 = 1575.42e6;
 
@@ -119,6 +122,8 @@ pub struct Banner {
     pub flash: &'static str,
     pub boot: &'static str,
     pub rf: &'static str,
+    /// The last run's crash (diag.rs), if it crashed.
+    pub crash: Option<String<160>>,
 }
 
 struct Search {
@@ -310,10 +315,11 @@ struct Latch {
 
 /// Capture states; `gal` = the id of the Galileo reference started with this capture
 /// (0 = none): the nav task searches Galileo only in a capture that has one.
+/// `recheck`: a BeiDou recheck capture (only the hinted satellites are searched in it).
 enum Cap {
     Idle,
-    Started(Instant, u32),
-    Reading { buf: &'static mut [u8; CAPTURE_BYTES], off: usize, gal: u32, stamp: Option<(u32, u32)> },
+    Started(Instant, u32, bool),
+    Reading { buf: &'static mut [u8; CAPTURE_BYTES], off: usize, gal: u32, stamp: Option<(u32, u32)>, recheck: bool },
     Waiting(Instant),
 }
 
@@ -331,6 +337,8 @@ struct Auto {
     bds_retry: [Option<Instant>; 64],
     /// Captures time-stamped on the latch grid: (id, tick id, samples after it) - BeiDou
     caps: heapless::Vec<(u32, u32, u32), 4>,
+    /// BeiDou satellites to look for again in a fresh capture (see BdsHint)
+    bds_hints: heapless::Vec<BdsHint, 8>,
     last_tick_byte: Option<u8>,
     preds: heapless::Vec<nav::receiver::Pred, 24>,
     gref: Option<GalRef>,
@@ -341,7 +349,7 @@ struct Auto {
 impl Auto {
     fn new(on: bool) -> Self {
         Self { on, cands: Candidates::new(), cands_at: None, cap: Cap::Idle, last_acq: None, retry_after: [None; 33], force: 0,
-               gcands: heapless::Vec::new(), gal_retry: [None; 37], bds_retry: [None; 64], caps: heapless::Vec::new(), last_tick_byte: None,
+               gcands: heapless::Vec::new(), gal_retry: [None; 37], bds_retry: [None; 64], caps: heapless::Vec::new(), bds_hints: heapless::Vec::new(), last_tick_byte: None,
                preds: heapless::Vec::new(), gref: None,
                next_id: 1, latch: None }
     }
@@ -388,6 +396,10 @@ pub async fn run(fpga: SendFpga, banner: Banner) -> ! {
             usb::send_wait(banner.flash).await;
             usb::send_wait(banner.boot).await;
             usb::send_wait(banner.rf).await;
+            if let Some(c) = &banner.crash { usb::send_wait(c).await; }
+            let mut st: String<64> = String::new();
+            let _ = write!(st, "stack: {} of {} bytes never used\r\n", crate::diag::stack_free(), crate::diag::stack_size());
+            usb::send_wait(&st).await;
             let mut l: String<48> = String::new();
             let _ = write!(l, "nch: {}\r\nauto: {}\r\n", nch_fpga, if auto.on { "on" } else { "off" });
             usb::send_wait(&l).await;
@@ -627,7 +639,8 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
     }
 
     // tracking loops
-    let mut nco = [0u8; 1 + 8 * NCH];        // [mask, code/carr words per channel]
+    let mut nco = [0u8; 2 + 8 * NCH];        // [mask lo, mask hi, code/carr words per channel]
+    let mut nco_mask = 0u16;
     for i in 0..NCH {
         let c = &mut chans[i];
         let Some(trk) = c.trk.as_mut() else { continue };
@@ -692,9 +705,9 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
             }
         }
 
-        nco[0] |= 1 << i;
-        nco[1 + 8 * i..5 + 8 * i].copy_from_slice(&fpga::fword(trk.code_hz()).to_le_bytes());
-        nco[5 + 8 * i..9 + 8 * i].copy_from_slice(&fpga::fword(trk.carr_hz()).to_le_bytes());
+        nco_mask |= 1 << i;
+        nco[2 + 8 * i..6 + 8 * i].copy_from_slice(&fpga::fword(trk.code_hz()).to_le_bytes());
+        nco[6 + 8 * i..10 + 8 * i].copy_from_slice(&fpga::fword(trk.carr_hz()).to_le_bytes());
 
         // false lock: the PLL sits 500 Hz (GPS) / 125 Hz (Galileo) off. Try +, then -,
         // from where it locked.
@@ -735,10 +748,11 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
             }
         }
     }
-    if nco[0] != 0 {
-        let last = 7 - nco[0].leading_zeros() as usize;   // up to the highest channel that changed
+    if nco_mask != 0 {
+        let last = 15 - nco_mask.leading_zeros() as usize;   // up to the highest channel that changed
+        nco[..2].copy_from_slice(&nco_mask.to_le_bytes());
         let t = Instant::now();
-        let _ = fpga.write_all_nco(&nco[..1 + 8 * (last + 1)]).await;
+        let _ = fpga.write_all_nco(&nco[..2 + 8 * (last + 1)]).await;
         tm.wr = tm.wr.max(t.elapsed().as_micros());
     }
 
@@ -749,8 +763,8 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
         if auto.on {
             // every 10 s: $PGNSS,LOOP,<worst pass us>,<worst burst read>,<worst NCO write>,<dropped lines>
             if tm.passes % 10_000 == 0 {
-                usb::send(&nav::nmea::sentence(format_args!("PGNSS,LOOP,{},{},{},{}",
-                    tm.pass, tm.rd, tm.wr, usb::take_dropped())));
+                usb::send(&nav::nmea::sentence(format_args!("PGNSS,LOOP,{},{},{},{},{}",
+                    tm.pass, tm.rd, tm.wr, usb::take_dropped(), crate::diag::stack_free())));
             }
         } else {
             let (errs, cleared) = usb::take_errors();
@@ -850,6 +864,17 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
     // stamp, they line up exactly like an aiding prediction. At the capture start the
     // signal's code was at chip -code_phase; at the tick before it, rate x (samples / fs)
     // chips earlier.
+    while let Ok(h) = BDS_HINT.try_receive() {
+        if in_use_bds(chans, h.prn) { continue; }
+        if let Some(q) = auto.bds_hints.iter_mut().find(|q| q.prn == h.prn) { *q = h; }
+        else if auto.bds_hints.push(h).is_err() {
+            // full: the oldest goes
+            auto.bds_hints.remove(0);
+            let _ = auto.bds_hints.push(h);
+        }
+    }
+    // hints too old to recheck narrowly (the next full search will see them again)
+    auto.bds_hints.retain(|h| now - h.at < BDS_HINT_MAX_AGE && !in_use_bds(chans, h.prn));
     while let Ok(b) = BDS_FOUND.try_receive() {
         let Some(&(_, tick, div)) = auto.caps.iter().find(|c| c.0 == b.capture) else { continue };
         if in_use_bds(chans, b.prn) { continue; }
@@ -979,7 +1004,13 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
         Cap::Idle => {
             let free = chans.iter().position(|c| c.idle());
             let due = auto.last_acq.is_none_or(|t| now - t >= REACQ_AFTER);
-            if let (Some(rch), true, true) = (free, auto.cands.is_empty(), due) {
+            // BeiDou recheck first: hinted satellites, in a fresh capture, while the hints
+            // are young (needs a latch tick to time-stamp the capture)
+            let recheck = bds_on && !auto.bds_hints.is_empty() && auto.latch.is_some() && free.is_some()
+                && CAPTURE.is_free();
+            if recheck {
+                if fpga.capture_start().await.is_ok() { next = Some(Cap::Started(now, 0, true)); }
+            } else if let (Some(rch), true, true) = (free, auto.cands.is_empty(), due) {
                 // with Galileo: the free channel becomes the capture's timing reference
                 // (exactly 1.023 Mchip/s, released just before the capture starts)
                 let mut started = false;
@@ -1001,12 +1032,12 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                 }
                 if !started { started = fpga.capture_start().await.is_ok(); }
                 if started {
-                    next = Some(Cap::Started(now, gal));
+                    next = Some(Cap::Started(now, gal, false));
                     auto.last_acq = Some(now);
                 }
             }
         }
-        Cap::Started(t0, gal) => {
+        Cap::Started(t0, gal, recheck) => {
             match fpga.capture_busy().await {
                 Ok(false) => {
                     // (None: nav still holds the previous capture; try again next time)
@@ -1017,7 +1048,7 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                                 Some((l.tick_id.wrapping_add((tick.wrapping_sub(lb) as i8) as i32 as u32), div)),
                             _ => None,
                         };
-                        next = Some(Cap::Reading { buf, off: 0, gal: *gal, stamp });
+                        next = Some(Cap::Reading { buf, off: 0, gal: *gal, stamp, recheck: *recheck });
                     }
                 }
                 _ if now - *t0 > Duration::from_millis(200) => {
@@ -1033,7 +1064,7 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                 _ => {}
             }
         }
-        Cap::Reading { buf, off, gal, stamp } => {
+        Cap::Reading { buf, off, gal, stamp, recheck } => {
             let n = if busy { CAP_CHUNK_BUSY } else { CAP_CHUNK_IDLE };
             let end = (*off + n).min(CAPTURE_BYTES);
             if fpga.capture_read(&mut buf[*off..end]).await.is_ok() {
@@ -1059,8 +1090,21 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                     }
                     _ => 0,
                 };
-                CAPTURE.finish_fill(exclude, gal_exclude, gal_id, bds_exclude, bds_id);
-                next = Some(Cap::Waiting(now));
+                if *recheck {
+                    if bds_id == 0 {
+                        // no time stamp: no use; try again with the next capture
+                        CAPTURE.abandon_fill();
+                        next = Some(Cap::Idle);
+                    } else {
+                        for h in auto.bds_hints.iter() { let _ = BDS_RECHECK.try_send(*h); }
+                        auto.bds_hints.clear();
+                        CAPTURE.finish_fill(0, 0, 0, bds_exclude, bds_id, true);
+                        next = Some(Cap::Waiting(now));
+                    }
+                } else {
+                    CAPTURE.finish_fill(exclude, gal_exclude, gal_id, bds_exclude, bds_id, false);
+                    next = Some(Cap::Waiting(now));
+                }
             }
         }
         Cap::Waiting(t0) => {

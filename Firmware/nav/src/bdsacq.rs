@@ -89,6 +89,7 @@ pub struct BdsAcq {
 pub struct BdsSearch {
     prn: u8,
     d: i32,
+    d_end: i32,
     b: usize,
     best: (f32, i32, usize),
     second: f32,
@@ -103,7 +104,17 @@ impl BdsSearch {
         }
         fft.forward(&mut wk.work);
         buf.code_scale = quantise_n(&wk.work, &mut buf.code);
-        Self { prn, d: -N_DOP, b: 0, best: (-1.0, 0, 0), second: 1.0 }
+        Self { prn, d: -N_DOP, d_end: N_DOP, b: 0, best: (-1.0, 0, 0), second: 1.0 }
+    }
+
+    /// The same search over Doppler bins `center - half ..= center + half` only (bins of
+    /// DOP_STEP): re-finding a satellite already found, whose Doppler can only have drifted
+    /// a little since.
+    pub fn around(buf: &mut BdsBuffers, wk: &mut BdsWork, fft: &Fft16k, prn: u8, center: i32, half: i32) -> Self {
+        let mut s = Self::new(buf, wk, fft, prn);
+        s.d = (center - half).max(-N_DOP);
+        s.d_end = (center + half).min(N_DOP);
+        s
     }
 
     pub fn step(&mut self, buf: &BdsBuffers, wk: &mut BdsWork, fft: &Fft16k) -> Option<BdsAcq> {
@@ -144,7 +155,7 @@ impl BdsSearch {
             self.second = second.max(1e-12);
         }
         self.d += 1;
-        if self.d <= N_DOP { return None; }
+        if self.d <= self.d_end { return None; }
         Some(BdsAcq {
             prn: self.prn,
             ratio: self.best.0 / self.second,

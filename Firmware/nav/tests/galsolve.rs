@@ -87,6 +87,25 @@ fn galileo_coarse_time_and_combined_fix() {
         println!("E{prn}: true t_raw {t_raw:.9}  recovered {got:.9}  (diff {:.1} ns)", (got - t_raw) * 1e9);
         assert!((got - t_raw).abs() < 1e-9);
     }
+    // 1b. page timing (no position): the page began on an even second, `dumps` 4 ms code
+    // periods before the latch; one GPS satellite's time picks the even second
+    let t_gps_ref = synth_t_raw(&gps[0].1, x, t_rx, 0.0);
+    for (prn, e) in &gal {
+        let t_raw = synth_t_raw(e, x, t_rx, dg);
+        for back in [0.0, 2.0, 6.0] {                        // page decoded 0 / 2 / 6 s earlier
+            let page_start = 2.0 * (t_raw / 2.0).floor() - back;
+            let since = t_raw - page_start;
+            let dumps = (since / 4e-3).floor();
+            let tau_chips = (since - dumps * 4e-3) * CHIP_RATE + PROMPT_LAG_CHIPS_GAL;
+            let page_k = 1_000u64;
+            let mc = MeasCh { gen: 1, k: page_k + dumps as u64, chip: tau_chips.floor() as u16,
+                              phase: ((tau_chips - tau_chips.floor()) * 65536.0) as u16,
+                              doppler: f64::NAN, cn0: 40.0, carr: f64::NAN, carr_ticks: 0 };
+            let got = Receiver::t_raw_gal_paged(page_k, &mc, t_gps_ref);
+            println!("E{prn}: page {back} s back: true {t_raw:.9} paged {got:.9} (diff {:.1} ns)", (got - t_raw) * 1e9);
+            assert!((got - t_raw).abs() < 1e-9);
+        }
+    }
     // 2. combined solve: 4 GPS + Galileo, no noise: position, clock and offset come back
     let mut obs = vec![];
     for (prn, e) in &gps { obs.push((*prn, *e, synth_t_raw(e, x, t_rx, 0.0), false)); }
@@ -100,6 +119,14 @@ fn galileo_coarse_time_and_combined_fix() {
     assert!(err < 0.01 && (f.gal_offset_m - dg).abs() < 0.01 && (f.t_rx - t_rx).abs() < 1e-10);
     let g = solve(&list[..4], &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None, bds_prior: None }).unwrap();
     println!("GPS only: PDOP {:.2} -> with Galileo {:.2}", g.pdop, f.pdop);
+    // 3 GPS + 3 Galileo, nothing known (cold, page-timed): a fix with the offset solved
+    if gal.len() >= 3 {
+        let mixed: Vec<Obs> = vec![list[0], list[1], list[2], list[4], list[5], list[6]];
+        let m = solve(&mixed, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None, bds_prior: None }).unwrap();
+        let err = ((m.pos[0]-x[0]).powi(2) + (m.pos[1]-x[1]).powi(2) + (m.pos[2]-x[2]).powi(2)).sqrt();
+        println!("3 GPS + 3 Galileo, no prior: position error {:.4} m, offset {:.2} m, PDOP {:.1}", err, m.gal_offset_m, m.pdop);
+        assert!(err < 0.05 && (m.gal_offset_m - dg).abs() < 0.05);
+    }
     // 3 GPS + 1 Galileo with the offset known: still a fix (impossible without the prior)
     let few: Vec<Obs> = vec![list[0], list[1], list[2], list[4]];
     assert!(solve(&few, &SolveOpts { tropo: true, iono: None, x0: None, gal_prior: None, bds_prior: None }).is_none());

@@ -38,5 +38,5 @@ pub mod consts {
     pub const SAMPLES_PER_MS: usize = 16368;
     pub const MS_PER_BIT: u64 = 20;
     pub const MS_PER_SUBFRAME: u64 = 6000;
-    pub const NCH: usize = 8;                  // FPGA channels
+    pub const NCH: usize = 16;                 // FPGA channels
 }

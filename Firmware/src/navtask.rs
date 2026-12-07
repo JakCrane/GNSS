@@ -44,7 +44,6 @@ const SLOTS: u32 = STORE_SECTOR_SIZE / SLOT;
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 const PREDICT_EVERY: u32 = 5;            // fixes between aiding predictions
 
-static mut STORE_BUF: [u8; SLOT as usize] = [0; SLOT as usize];
 
 /// The hot-start store in flash (see STORE_SECTOR).
 struct Store {
@@ -120,17 +119,22 @@ const _: () = assert!(core::mem::size_of::<BdsBuffers>() <= core::mem::size_of::
 const D2_SRAM: usize = 0x3000_0000;
 const DTCM: usize = 0x2000_0000;
 const _: () = assert!(core::mem::size_of::<BdsWork>() + core::mem::size_of::<Fft16k>() <= 288 * 1024);
-const _: () = assert!(core::mem::size_of::<LdpcWork>() <= 128 * 1024);
+const STORE_MEM: usize = DTCM + core::mem::size_of::<LdpcWork>().next_multiple_of(32);
+const _: () = assert!(core::mem::size_of::<LdpcWork>().next_multiple_of(32) + 16 * 1024 <= 128 * 1024);
 // (the union is the size of the larger of the two)
 
 static mut ACQ_MEM: AcqMem = AcqMem { gps: ManuallyDrop::new(AcqBuffers::new()) };
 static mut FFT: Fft = Fft::empty();
-static mut FFT8K: Fft8k = Fft8k::empty();
+/// The navigation state, ~100 KB: a static built in place (Receiver::init_at), since
+/// building it as a local needed more stack than the firmware has.
+static mut RX: core::mem::MaybeUninit<Receiver> = core::mem::MaybeUninit::uninit();
 
 enum Stage {
     Gps { prepared: usize, prn: u8, search: Option<PrnSearch> },
     Gal { prepared: usize, prn: u8, search: Option<GalSearch> },
     Bds { prepared: usize, prn: u8, search: Option<BdsSearch> },
+    /// A recheck capture: only the hinted BeiDou satellites, each near its Doppler.
+    BdsCheck { prepared: usize, i: usize, search: Option<BdsSearch> },
     Done,
 }
 
@@ -146,10 +150,18 @@ struct AcqJob {
     found: Candidates,
     gal_found: u32,
     bds_found: u32,
+    t0: Instant,                                    // when the capture was handed over
+    hints: heapless::Vec<BdsHint, 8>,               // recheck: the satellites to look for
 }
 
 /// What a slice of work finished.
-enum Done { Nothing, Gps, Gal, Bds, All }
+enum Done { Nothing, Gps, Gal, Bds, BdsCheck, All }
+
+/// Recheck Doppler band: +- this many 100 Hz bins at least, plus the drift a hint's age
+/// allows (a MEO satellite's Doppler changes by up to ~1 Hz/s), at most BDS_CHECK_MAX_BINS.
+const BDS_CHECK_MIN_BINS: i32 = 2;
+const BDS_CHECK_MAX_BINS: i32 = 8;
+const BDS_DRIFT_HZ_PER_S: f32 = 1.0;
 
 struct BdsMem { wk: &'static mut BdsWork, fft: &'static Fft16k }
 
@@ -242,11 +254,48 @@ impl AcqJob {
                     if r.ratio > bdsacq::THRESHOLD {
                         let refined = bdsacq::refine_doppler(self.cap, self.mean, &r);
                         let doppler = if (refined - r.doppler).abs() <= 70.0 { refined } else { r.doppler };
+                        // minutes old by the end of this search: recheck in a fresh capture
+                        let _ = BDS_HINT.try_send(BdsHint { prn: r.prn, doppler, at: self.t0 });
+                        self.bds_found += 1;
+                    }
+                }
+                Done::Nothing
+            }
+            Stage::BdsCheck { prepared, i, search } => {
+                let buf = unsafe { &mut mem.bds };
+                if *prepared < bdsacq::NB {
+                    if *prepared == 0 { self.mean = acq::capture_mean(self.cap); }
+                    bdsacq::prepare_block(buf, bm.wk, bm.fft, self.cap, self.mean, *prepared);
+                    *prepared += 1;
+                    return Done::Nothing;
+                }
+                if search.is_none() {
+                    let Some(h) = self.hints.get(*i) else {
+                        self.stage = Stage::Done;
+                        return Done::BdsCheck;
+                    };
+                    let age = (self.t0 - h.at).as_millis() as f32 / 1000.0;
+                    let half = (libm::ceilf((age * BDS_DRIFT_HZ_PER_S + 50.0) / bdsacq::DOP_STEP) as i32)
+                        .clamp(BDS_CHECK_MIN_BINS, BDS_CHECK_MAX_BINS);
+                    let center = libm::roundf(h.doppler / bdsacq::DOP_STEP) as i32;
+                    *search = Some(BdsSearch::around(buf, bm.wk, bm.fft, h.prn, center, half));
+                    return Done::Nothing;
+                }
+                if let Some(r) = search.as_mut().unwrap().step(buf, bm.wk, bm.fft) {
+                    *search = None;
+                    *i += 1;
+                    let ok = r.ratio > bdsacq::THRESHOLD;
+                    if ok {
+                        let refined = bdsacq::refine_doppler(self.cap, self.mean, &r);
+                        let doppler = if (refined - r.doppler).abs() <= 70.0 { refined } else { r.doppler };
                         let _ = BDS_FOUND.try_send(BdsCandidate {
                             prn: r.prn, doppler, code_phase: r.code_phase, ratio: r.ratio, capture: self.bds_id,
                         });
                         self.bds_found += 1;
                     }
+                    // $PGNSS,BCHK,<prn>,<ratio>,<Doppler Hz>,<OK|MISS>
+                    usb::send(&nav::nmea::sentence(format_args!("PGNSS,BCHK,{},{:.1},{:.0},{}",
+                        r.prn, r.ratio, r.doppler, if ok { "OK" } else { "MISS" })));
                 }
                 Done::Nothing
             }
@@ -270,15 +319,21 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
     let fft: &'static mut Fft = unsafe { &mut *addr_of_mut!(FFT) };
     fft.init();
     let fft: &'static Fft = fft;
-    let fft8k: &'static mut Fft8k = unsafe { &mut *addr_of_mut!(FFT8K) };
+    let fft8k: &'static mut Fft8k = unsafe { &mut *(FFT8K_MEM as *mut Fft8k) };
     fft8k.init();
     let fft8k: &'static Fft8k = fft8k;
 
-    let mut rx = Receiver::new();
+    // Safety: RX is only touched here, once; init_at writes every field.
+    let rx: &'static mut Receiver = unsafe {
+        let p = addr_of_mut!(RX) as *mut Receiver;
+        Receiver::init_at(p);
+        &mut *p
+    };
     rx.doppler_sign = 1.0;            // measured on a recorded run (nav/tests/replay.rs)
 
     // hot start: whatever was saved last time
-    let sbuf: &'static mut [u8; SLOT as usize] = unsafe { &mut *addr_of_mut!(STORE_BUF) };
+    // (the hot-start buffer sits in the DTCM after the LDPC workspace)
+    let sbuf: &'static mut [u8; SLOT as usize] = unsafe { &mut *(STORE_MEM as *mut [u8; SLOT as usize]) };
     let (mut store, saved) = Store::open(Flash::new_blocking(flash), sbuf);
     let hot = saved.as_ref().map(|sv| {
         rx.restore(sv);
@@ -381,10 +436,14 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
         }
         if job.is_none() {
             if let Some((cap, exclude, gal_exclude, gal_id, bds_exclude, bds_id)) = CAPTURE.take() {
+                let recheck = CAPTURE.is_recheck();
+                let mut hints = heapless::Vec::new();
+                while let Ok(h) = BDS_RECHECK.try_receive() { let _ = hints.push(h); }
+                let stage = if recheck { Stage::BdsCheck { prepared: 0, i: 0, search: None } }
+                            else { Stage::Gps { prepared: 0, prn: 1, search: None } };
                 job = Some(AcqJob {
-                    cap, exclude, gal_exclude, gal_id, bds_exclude, bds_id, mean: 0.0,
-                    stage: Stage::Gps { prepared: 0, prn: 1, search: None },
-                    found: Candidates::new(), gal_found: 0, bds_found: 0,
+                    cap, exclude, gal_exclude, gal_id, bds_exclude, bds_id, mean: 0.0, stage,
+                    found: Candidates::new(), gal_found: 0, bds_found: 0, t0: Instant::now(), hints,
                 });
                 acq_t0 = Instant::now();
             }
@@ -416,6 +475,12 @@ pub async fn run(flash: Peri<'static, FLASH>) -> ! {
                     // $PGNSS,BACQ,<seconds since the capture>,<found>
                     usb::send(&nav::nmea::sentence(format_args!("PGNSS,BACQ,{:.1},{}",
                         acq_t0.elapsed().as_millis() as f32 / 1000.0, j.bds_found)));
+                }
+                Done::BdsCheck => {
+                    // $PGNSS,BCHKD,<seconds>,<rechecked>,<confirmed>
+                    usb::send(&nav::nmea::sentence(format_args!("PGNSS,BCHKD,{:.1},{},{}",
+                        acq_t0.elapsed().as_millis() as f32 / 1000.0, j.hints.len(), j.bds_found)));
+                    ACQ_DONE.signal(());                  // the tracking task's capture is free again
                 }
                 Done::All => {
                     CAPTURE.release();
@@ -458,7 +523,7 @@ fn emit(rx: &Receiver, last_fix: Option<Instant>) {
     rx.nmea(state_name(), valid, |l| usb::send(l));
 }
 
-/// $PGNSS,GAL,<prn>:<C/N0>:<pages ok>/<pages failed>:<Viterbi order or ->:<ephemeris 0/1>,...
+/// $PGNSS,GAL,<prn>:<C/N0>:<pages ok>/<pages failed>:<Viterbi order or ->:<ephemeris 0/1>,...,PG<ok>/<bad>,OFF<m>
 fn gal_report(rx: &Receiver) {
     let mut st: heapless::Vec<GalStatus, { nav::consts::NCH }> = heapless::Vec::new();
     rx.gal_status(&mut st);
@@ -470,6 +535,9 @@ fn gal_report(rx: &Receiver) {
         let _ = core::fmt::Write::write_fmt(&mut l, format_args!(",{}:{:.0}:{}/{}:{}:{}",
             g.prn, if g.cn0.is_finite() { g.cn0 } else { 0.0 }, g.pages_ok, g.pages_bad, conv, g.eph as u8));
     }
+    // page timing checked against position timing: PG<agreed>/<disagreed> (all should agree)
+    let (pg_ok, pg_bad) = rx.page_check();
+    let _ = core::fmt::Write::write_fmt(&mut l, format_args!(",PG{}/{}", pg_ok, pg_bad));
     // last field: the learned Galileo-GPS offset, m (blank until measured)
     let _ = match rx.gal_offset() {
         Some(o) => core::fmt::Write::write_fmt(&mut l, format_args!(",OFF{:.1}", o)),

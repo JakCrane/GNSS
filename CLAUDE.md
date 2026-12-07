@@ -6,11 +6,14 @@ maths in `Firmware/nav/`), with Python analysis tools in `Sims/`.
 
 - Flash the board: `Firmware/flash.sh` (builds firmware + embeds `Gateware/build/top.bit`;
   rebuild the bitstream with `Gateware/compile.sh` first if the gateware changed).
+- 16 tracking channels. MCU<->FPGA SPI is mode 1 at 16 MHz with an 8-clock gap between bytes
+  (`Gateware/mcu_spi.sv` runs on SCK; testbench `Gateware/sim/spi/run.sh`). Firmware and
+  bitstream must match: always flash them together (`Firmware/flash.sh` embeds the bitstream).
 - Board output: NMEA + `$PGNSS,...` status lines on the USB serial port (auto mode).
   Command list and sentence meanings: top of `Firmware/src/main.rs`.
 - Logging outdoors: `python3 Sims/log_board.py`; raw-data runs: `Sims/field.sh` (track.py).
 - BeiDou B1C (C19-C46) is acquired, tracked, decoded (B-CNAV1, LDPC) and used in fixes alongside
-  GPS and Galileo; serial command `bds off` / `bds on` (default on). Status: `$PGNSS,BDS`, `BACQ`, `BSRCH`.
+  GPS and Galileo; serial command `bds off` / `bds on` (default on). Status: `$PGNSS,BDS`, `BACQ`, `BCHK` (recheck in a fresh capture), `BSRCH`.
 - RTK (carrier phase, L1): the board sends `$PGNSS,RAW/RAWS`; `python3 Sims/rinex.py <log>` makes
   RINEX for RTKLIB (`Sims/rtk/static_l1.conf`). How-to: `Docs/rtk.md`.
 

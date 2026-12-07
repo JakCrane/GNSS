@@ -1,5 +1,5 @@
 module regs #(
-    parameter int NCH = 4                       // tracking channels (1..8)
+    parameter int NCH = 4                       // tracking channels (1..16)
 ) (
     input  logic       clk,
     input  logic [7:0] rx_byte,
@@ -48,7 +48,7 @@ module regs #(
     localparam logic [6:0] A_NCH       = 7'h05;   // number of channels in this build
     localparam logic [6:0] A_ALLRES    = 7'h06;   // read:  every channel's 25 result bytes, ch0 first (streaming)
                                                   //        reading it also clears the dump flags, like 0x04
-    localparam logic [6:0] A_NCO_ALL   = 7'h07;   // write: [mask] then 8 bytes per channel: code[4], carr[4] (streaming)
+    localparam logic [6:0] A_NCO_ALL   = 7'h07;   // write: [mask lo, mask hi] then 8 bytes per channel: code[4], carr[4] (streaming)
     localparam logic [6:0] A_RFCFG     = 7'h08;   // write 4 bytes LE (0x08..0x0B): a MAX2769 word,
                                                   // {data[27:0], addr[3:0]}; sent at frame end.
                                                   // STATUS bit 2 = still sending.
@@ -72,9 +72,8 @@ module regs #(
     localparam logic [6:0] A_DUMPCNT   = 7'h32;   //   (0x33..0x38: Galileo data prompt I, Q)
     localparam logic [6:0] A_RES_END   = 7'h38;
 
-    localparam logic [6:0] A_MEAS      = 7'h40;   // tick, then 5 bytes per channel
+    localparam logic [6:0] A_MEAS      = 7'h40;   // read (streaming): tick, then 5 bytes per channel
     localparam int         MEAS_BYTES = 1 + 5 * NCH;
-    localparam logic [6:0] A_MEAS_END = A_MEAS + 7'(MEAS_BYTES - 1);
 
     localparam int         CARR_BYTES = 1 + 5 * NCH;
     localparam logic [6:0] A_CAPTIME  = 7'h0E;    // read (streaming) 4 bytes: when the last capture
@@ -91,7 +90,8 @@ module regs #(
 
     // streaming addresses stay put: every byte of the frame goes to / comes from the same port
     wire       stream_addr = (addr == A_CAPDATA) || (addr == A_ALLRES) || (addr == A_NCO_ALL)
-                          || (addr == A_CODEMEM) || (addr == A_CARRMEAS) || (addr == A_CAPTIME);
+                          || (addr == A_CODEMEM) || (addr == A_CARRMEAS) || (addr == A_CAPTIME)
+                          || (addr == A_MEAS);
     wire [6:0] next_addr   = stream_addr ? addr : addr + 1'b1;
     wire [6:0] rd_addr     = rx_first ? hdr_addr : next_addr;
 
@@ -117,27 +117,28 @@ module regs #(
     // ---------------------------------------------------------------- channel select
     // Writes to 0x10..0x1C and reads of 0x20..0x32 go to channel `sel`. A write frame
     // starting at 0x0F selects and configures in one go: [sel, ctrl, prn, code, carr, slew].
-    logic [2:0] sel = '0;
+    logic [3:0] sel = '0;
     wire        sel_ok = (32'(sel) < NCH);
 
     // ---------------------------------------------------------------- burst NCO write
-    // A_NCO_ALL write frame: byte 0 = mask (bit i: update channel i), then 8 bytes for each
+    // A_NCO_ALL write frame: bytes 0, 1 = mask (bit i: update channel i), then 8 bytes for each
     // channel 0..NCH-1 in turn (code fword LE, carrier fword LE). Bytes for channels not in
     // the mask are ignored. Like the per-channel path, the words land in the shadows and go
     // live at frame end, so every channel changes on the same clock.
-    logic [6:0] nco_ptr  = '0;                    // byte number within the frame (0 = mask)
-    logic [7:0] nco_mask = '0;
-    wire  [5:0] nco_k    = 6'(nco_ptr - 7'd1);    // data byte number after the mask
-    wire  [2:0] nco_ch   = nco_k[5:3];
-    wire  [2:0] nco_b    = nco_k[2:0];            // 0..3 code, 4..7 carrier
-    wire        nco_wr   = wr && (addr == A_NCO_ALL) && (nco_ptr != 0) && (nco_ptr <= 7'(8 * NCH))
-                           && (32'(nco_ch) < NCH) && nco_mask[nco_ch];
+    logic [7:0]  nco_ptr  = '0;                   // byte number within the frame (0, 1 = mask)
+    logic [15:0] nco_mask = '0;
+    wire  [6:0]  nco_k    = 7'(nco_ptr - 8'd2);   // data byte number after the mask
+    wire  [3:0]  nco_ch   = nco_k[6:3];
+    wire  [2:0]  nco_b    = nco_k[2:0];           // 0..3 code, 4..7 carrier
+    wire         nco_wr   = wr && (addr == A_NCO_ALL) && (nco_ptr >= 8'd2) && (nco_ptr <= 8'(1 + 8 * NCH))
+                            && (32'(nco_ch) < NCH) && nco_mask[nco_ch];
 
     always_ff @(posedge clk) begin
         if (rx_first) begin
             nco_ptr <= '0;
         end else if (wr && addr == A_NCO_ALL) begin
-            if (nco_ptr == 0) nco_mask <= rx_byte;
+            if (nco_ptr == 0) nco_mask[7:0]  <= rx_byte;
+            if (nco_ptr == 1) nco_mask[15:8] <= rx_byte;
             if (nco_ptr != '1) nco_ptr <= nco_ptr + 1'b1;   // stop at the end, don't wrap
         end
     end
@@ -155,7 +156,7 @@ module regs #(
 
     always_ff @(posedge clk) begin
         if (wr) begin
-            if (addr == A_CH_SEL) sel <= rx_byte[2:0];
+            if (addr == A_CH_SEL) sel <= rx_byte[3:0];
             if (sel_ok) begin
                 case (addr)
                     A_CH_CTRL:     begin
@@ -338,12 +339,12 @@ module regs #(
 
     // Which byte of the burst goes out next. Byte 0 is picked on the header byte (rx_first),
     // every later byte on the rx_valid of the byte before it.
-    logic [7:0] all_ptr = '0;
+    logic [9:0] all_ptr = '0;
     always_ff @(posedge clk)
-        if (rx_first)                                                    all_ptr <= 8'd1;
-        else if (rx_valid && addr == A_ALLRES && all_ptr != 8'hFF)      all_ptr <= all_ptr + 1'b1;
+        if (rx_first)                                                    all_ptr <= 10'd1;
+        else if (rx_valid && addr == A_ALLRES && all_ptr != 10'h3FF)    all_ptr <= all_ptr + 1'b1;
 
-    wire [7:0]             all_idx = rx_first ? 8'd0 : all_ptr;
+    wire [9:0]             all_idx = rx_first ? 10'd0 : all_ptr;
     wire [ALL_BYTES*8-1:0] all_rd  = rx_first ? all_live : all_snap;
 
     // ---------------------------------------------------------------- measurement latch
@@ -376,7 +377,11 @@ module regs #(
         if (rx_first) meas_snap <= meas;
 
     wire [MEAS_BYTES*8-1:0] meas_rd  = rx_first ? meas : meas_snap;
-    wire [6:0]              meas_idx = rd_addr - A_MEAS;
+    logic [7:0] meas_ptr = '0;
+    always_ff @(posedge clk)
+        if (rx_first)                                                 meas_ptr <= 8'd1;
+        else if (rx_valid && addr == A_MEAS && meas_ptr != 8'hFF)    meas_ptr <= meas_ptr + 1'b1;
+    wire [7:0]              meas_idx = rx_first ? 8'd0 : meas_ptr;
 
     // ---------------------------------------------------------------- carrier-phase latch
     // Same tick, same clock edge as the code latch above; read through A_CARRMEAS.
@@ -426,8 +431,8 @@ module regs #(
     always_comb begin
         if (rd_addr >= A_RESULTS && rd_addr <= A_RES_END) begin
             tx_byte = results[res_idx*8 +: 8];               // byte number res_idx
-        end else if (rd_addr >= A_MEAS && rd_addr <= A_MEAS_END) begin
-            tx_byte = meas_rd[meas_idx*8 +: 8];
+        end else if (rd_addr == A_MEAS) begin
+            tx_byte = (32'(meas_idx) < MEAS_BYTES) ? meas_rd[meas_idx*8 +: 8] : 8'h00;
         end else if (rd_addr == A_CAPTIME) begin
             tx_byte = (ct_idx < 3'd4) ? ct_rd[ct_idx*8 +: 8] : 8'h00;
         end else if (rd_addr == A_CARRMEAS) begin
@@ -441,7 +446,7 @@ module regs #(
                 A_CAPDATA:   tx_byte = cap_rdata;
                 A_DUMPFLAGS: tx_byte = 8'(dump_flags);
                 A_NCH:       tx_byte = 8'(NCH);
-                A_CH_SEL:    tx_byte = {5'b0, sel};
+                A_CH_SEL:    tx_byte = {4'b0, sel};
                 default:     tx_byte = 8'h00;
             endcase
         end

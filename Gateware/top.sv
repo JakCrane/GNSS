@@ -61,7 +61,7 @@ module top (
         .tx_taken  (tx_taken)
     );
 
-    localparam int NCH = 8;                     // tracking channels (1..8; firmware NCH must match)
+    localparam int NCH = 16;                    // tracking channels (1..16; firmware NCH must match)
 
     wire signed [2:0] sample = i1_sync ? (i0_sync ?  3'sd3 :  3'sd1)
                                    : (i0_sync ? -3'sd3 : -3'sd1);

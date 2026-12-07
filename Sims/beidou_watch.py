@@ -34,12 +34,15 @@ def main():
     used_now, used_prev = set(), set()     # BeiDou PRNs in the fix (this / last epoch)
     ever_used = set()
     bds_state = {}                         # prn -> (frames ok, eph)
+    bds_cn0_by_prn = {}                    # prn -> C/N0 from the last $PGNSS,BDS
     warned = set()                         # (prn, failed count) already reported
-    last_summary = -1e9
-    n_gps = n_gal = 0
     fix = False
+    stat = None                            # latest $PGNSS,STAT: GPS trk/eph/used, GAL trk/eph/used
+    cn0 = {"GP": [], "GA": [], "GB": []}   # latest C/N0s per system (from GSV)
+    gsv = {"GP": [], "GA": [], "GB": []}
+    last_status = -1e9
     print(f"{BOLD}Watching for BeiDou{END} (full log: {path}). Ctrl-C to stop.\n"
-          f"{DIM}BeiDou starts after the first GPS fix; searches take a minute or two each.{END}")
+          f"{DIM}A full BeiDou search takes a few minutes; what it sees is then rechecked in a fresh capture and lined up.{END}")
     for raw in follow(path, once):
         parts = raw.split(None, 2)
         if len(parts) < 3 or not parts[2].startswith("$"):
@@ -52,7 +55,7 @@ def main():
             fix = f[6] not in ("", "0")
             if fix and t_first_fix is None:
                 t_first_fix = t
-                print(f"[{stamp}] GPS fix ({f[7]} satellites) - BeiDou can be placed from now on")
+                print(f"[{stamp}] first fix ({f[7]} satellites)")
             new = used_now - used_prev
             gone = used_prev - used_now
             if new:
@@ -64,19 +67,48 @@ def main():
             if gone and not used_now:
                 print(f"[{stamp}] BeiDou dropped out of the fix (was {', '.join(f'C{p:02d}' for p in sorted(gone))})")
             used_prev, used_now = used_now, set()
-            if t - last_summary >= 60:
-                last_summary = t
-                tracking = sorted(bds_state)
-                print(f"{DIM}[{stamp}] {int(t // 60)} min: fix {'yes' if fix else 'no'}, "
-                      f"BeiDou tracked {', '.join(f'C{p:02d}' for p in tracking) or 'none'}, "
-                      f"in fix {', '.join(f'C{p:02d}' for p in sorted(used_prev)) or 'none'}{END}")
+            if t - last_status >= 10 and stat:
+                # every 10 s, as galileo_test.py: satellites per system and mean C/N0
+                last_status = t
+                mean = lambda x: f"{sum(x) / len(x):4.1f}" if x else "  - "
+                n_bds = len(bds_state)
+                n_bds_eph = sum(1 for _, e in bds_state.values() if e)
+                bds_cn0 = cn0["GB"] or list(bds_cn0_by_prn.values())      # (GSV lists only placed sats)
+                cols = [("GPS", stat[0], stat[1], stat[2], cn0["GP"]),
+                        ("GAL", stat[3], stat[4], stat[5], cn0["GA"]),
+                        ("BDS", n_bds, n_bds_eph, len(used_prev), bds_cn0)]
+                print(f"[{stamp}] " + " | ".join(
+                    f"{name} {'#' * trk:6s} {trk} trk {eph} eph {used} used C/N0 {mean(c)}"
+                    for name, trk, eph, used, c in cols) + f" | fix {'yes' if fix else 'no'}")
+        elif tag in ("$GPGSV", "$GAGSV", "$GBGSV") and len(f) >= 4:
+            sy = tag[1:3]
+            if f[2] == "1":
+                gsv[sy] = []
+            for j in range(4, len(f) - 3, 4):
+                if f[j] and f[j + 3]:
+                    gsv[sy].append(float(f[j + 3]))
+            if f[1] == f[2]:
+                cn0[sy] = gsv[sy]
+        elif tag == "$PGNSS" and len(f) >= 9 and f[1] == "STAT":
+            try:
+                stat = [int(x) for x in f[3:9]]
+            except ValueError:
+                pass
         elif tag == "$GBGSA":
             used_now |= {int(x) for x in f[3:15] if x.strip().isdigit()}
         elif tag == "$PGNSS" and len(f) > 1:
             kind = f[1]
             if kind == "BACQ" and len(f) >= 4:
                 n = int(f[3])
-                print(f"[{stamp}] BeiDou search done ({f[2]} s): {n} satellite{'s' if n != 1 else ''} found")
+                print(f"[{stamp}] BeiDou search done ({f[2]} s): {n} satellite{'s' if n != 1 else ''} seen - rechecking in a fresh capture")
+            elif kind == "BCHK" and len(f) >= 6:
+                # $PGNSS,BCHK,<prn>,<ratio>,<Doppler>,<OK|MISS>: a hinted satellite in a fresh capture
+                ok = f[5] == "OK"
+                print(f"[{stamp}] C{int(f[2]):02d}: recheck in a fresh capture, ratio {f[3]} at "
+                      f"{int(float(f[4])):+d} Hz -> {'CONFIRMED, lining up' if ok else 'not seen this time'}")
+            elif kind == "BCHKD" and len(f) >= 5:
+                # $PGNSS,BCHKD,<seconds>,<rechecked>,<confirmed>
+                print(f"[{stamp}] BeiDou recheck done ({f[2]} s): {f[4]} of {f[3]} confirmed")
             elif kind == "BSRCH" and len(f) >= 5:
                 ok = f[4] == "TRK"
                 print(f"[{stamp}] C{int(f[2]):02d}: code window search ratio {f[3]} -> "
@@ -93,6 +125,10 @@ def main():
                     except ValueError:
                         continue
                     seen.add(prn)
+                    try:
+                        bds_cn0_by_prn[prn] = float(cn0)
+                    except ValueError:
+                        pass
                     old_ok, old_eph = bds_state.get(prn, (0, False))
                     if prn not in bds_state:
                         print(f"[{stamp}] C{prn:02d}: tracking at {cn0} dB-Hz")
@@ -107,6 +143,7 @@ def main():
                 for prn in [p for p in bds_state if p not in seen]:
                     print(f"[{stamp}] C{prn:02d}: lost")
                     del bds_state[prn]
+                    bds_cn0_by_prn.pop(prn, None)
     if once:
         print(f"\nBeiDou satellites ever used in the fix: {', '.join(f'C{p:02d}' for p in sorted(ever_used)) or 'none'}")
 

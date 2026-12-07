@@ -66,13 +66,17 @@ const SPI_WRITE_BIT: u8 = 0x80;  // header bit 7 = 1: write
 /// 6 x int24 (E, P, L as I, Q) + dump count + 2 x int24 (Galileo data prompt I, Q; 0 for GPS).
 pub const RESULTS_BYTES: usize = 25;
 
-/// Most channels a bitstream can have (regs.sv: sel is 3 bits).
-pub const MAX_CH: usize = 8;
+/// Most channels a bitstream can have (regs.sv: sel is 4 bits).
+pub const MAX_CH: usize = 16;
 /// Longest SPI frame: header + every channel's results (152 bytes at 8 channels).
 const MAX_FRAME: usize = 1 + MAX_CH * RESULTS_BYTES;
-/// Fastest SPI clock the FPGA can follow: it oversamples SCK with its 16.368 MHz clock, and
-/// spotting an edge takes 2-3 of those clocks (simulated: 4 MHz works, 8 MHz doesn't).
-const SPI_MAX_HZ: u32 = 4_000_000;
+/// SPI clock: the FPGA's SPI slave runs on SCK itself (Gateware/mcu_spi.sv, mode 1), so
+/// 16 MHz = the 64 MHz kernel clock / 4. Between bytes the MCU leaves SPI_GAP SCK periods
+/// idle (CFG2.MIDI) for the FPGA's register block to prepare the next byte: simulated
+/// (Gateware/sim/spi) good at 4 and up, so 8 leaves a 2x margin. 1 us per byte, twice the
+/// old 4 MHz link (which needed no gap) - room for 16 channels.
+const SPI_MAX_HZ: u32 = 16_000_000;
+const SPI_GAP: u8 = 8;
 
 bind_interrupts!(struct Irqs {
     EXTI15_10 => exti::InterruptHandler<interrupt::typelevel::EXTI15_10>;
@@ -96,7 +100,7 @@ impl Fpga {
     pub fn new(pins: FpgaPins) -> Self {
         let mut spi_cfg = spi::Config::default();
         spi_cfg.frequency = Hertz(SPI_MAX_HZ);
-        spi_cfg.mode = spi::MODE_0;
+        spi_cfg.mode = spi::MODE_1;
         spi_cfg.miso_pull = Pull::Down;
 
         Self {
@@ -114,6 +118,7 @@ impl Fpga {
                 // An empty embassy transfer sets 8-bit frames and enables the SPI, which
                 // `fifo_transfer` then relies on.
                 let _ = s.blocking_transfer_in_place::<u8>(&mut []);
+                set_gap();
                 s
             },
             cs: Output::new(pins.cs, Level::High, Speed::Low),
@@ -316,7 +321,9 @@ impl Fpga {
         }
         let mut cfg = self.spi.get_current_config();
         cfg.frequency = Hertz(hz);
-        self.spi.set_config(&cfg)
+        let r = self.spi.set_config(&cfg);
+        set_gap();
+        r
     }
 
     /// Bus integrity test, `n` rounds. Each round reads the ID register (checks MISO)
@@ -459,6 +466,16 @@ impl Fpga {
 /// Uses the SPI1 registers directly (the `Spi` object still owns the pins and did the
 /// configuration). At most `AHEAD` bytes are in flight, well inside the 16-byte RX FIFO,
 /// so it can't overrun even if an interrupt delays us.
+/// The inter-byte gap (see SPI_GAP): CFG2 can only change while the SPI is disabled.
+fn set_gap() {
+    use embassy_stm32::pac;
+    let r = pac::SPI1;
+    let on = r.cr1().read().spe();
+    r.cr1().modify(|w| w.set_spe(false));
+    r.cfg2().modify(|w| w.set_midi(SPI_GAP));
+    if on { r.cr1().modify(|w| w.set_spe(true)); }
+}
+
 fn fifo_transfer(buf: &mut [u8]) -> Result<(), spi::Error> {
     use embassy_stm32::pac;
     const AHEAD: usize = 8;
@@ -579,8 +596,10 @@ impl HeldInReset<'_> {
             Timer::after_micros(100).await;
         }
         let start = Instant::now();
+        // Loading takes ~2.4 s for the 16-channel bitstream (720 KB compressed, at the ECP5's
+        // default master SPI clock): the old 2 s limit gave up just before DONE.
         while self.fpga.done.is_low() {
-            if start.elapsed() > Duration::from_secs(2) {
+            if start.elapsed() > Duration::from_secs(10) {
                 return Err(BootErr::DoneTimeout);
             }
             Timer::after_micros(100).await;

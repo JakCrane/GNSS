@@ -43,7 +43,17 @@ fn finds_the_b1c_satellites_seen_by_the_pc() {
             let dc = (r.code_phase - pc + 5115.0).rem_euclid(10230.0) - 5115.0;
             println!("  C{prn:02}: PC ratio {pr:5.2} dop {pd:+6.0} | MCU ratio {:5.2} dop {:+6.0} refined {:+7.1} phase {:7.1} (PC - MCU {:+.1} chips)",
                      r.ratio, r.doppler, refd, r.code_phase, dc);
-            if r.ratio > THRESHOLD && (r.doppler - pd).abs() <= 150.0 && dc.abs() < 1.5 { hits += 1; }
+            if r.ratio > THRESHOLD && (r.doppler - pd).abs() <= 150.0 && dc.abs() < 1.5 {
+                hits += 1;
+                // the recheck: a narrow band around a hint whose Doppler is 250 Hz stale
+                // finds the same peak
+                let center = ((refd + 250.0) / DOP_STEP).round() as i32;
+                let mut n = BdsSearch::around(&mut buf, &mut wk, &fft, prn, center, 3);
+                let q = loop { if let Some(q) = n.step(&buf, &mut wk, &fft) { break q; } };
+                println!("        recheck (+-3 bins around {:+.0} Hz): ratio {:5.2} dop {:+6.0} phase {:7.1}",
+                         center as f32 * DOP_STEP, q.ratio, q.doppler, q.code_phase);
+                assert!(q.ratio > THRESHOLD && q.doppler == r.doppler && (q.code_phase - r.code_phase).abs() < 0.01);
+            }
         }
     }
     println!("noise (other PRNs) max ratio {noise_max:.2}; satellites found {hits}");
