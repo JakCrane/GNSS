@@ -35,6 +35,7 @@ def main():
     ever_used = set()
     bds_state = {}                         # prn -> (frames ok, eph)
     bds_cn0_by_prn = {}                    # prn -> C/N0 from the last $PGNSS,BDS
+    btrk_last = {}                         # prn -> time of the last BTRK line shown
     warned = set()                         # (prn, failed count) already reported
     fix = False
     stat = None                            # latest $PGNSS,STAT: GPS trk/eph/used, GAL trk/eph/used
@@ -109,6 +110,19 @@ def main():
             elif kind == "BCHKD" and len(f) >= 5:
                 # $PGNSS,BCHKD,<seconds>,<rechecked>,<confirmed>
                 print(f"[{stamp}] BeiDou recheck done ({f[2]} s): {f[4]} of {f[3]} confirmed")
+            elif kind == "BFL" and len(f) >= 6:
+                # $PGNSS,BFL,<prn>,<try>,<Hz>,<C/N0>: weak after locking - maybe 50 Hz off
+                what = {"1": "trying the carrier 25 Hz up", "2": "trying 25 Hz down",
+                        "3": "trying 50 Hz up", "4": "trying 50 Hz down",
+                        "5": "no better: giving up for now"}.get(f[3], f"try {f[3]}")
+                print(f"[{stamp}] C{int(f[2]):02d}: weak after locking ({f[5]} dB-Hz) - {what}")
+            elif kind == "BTRK" and len(f) >= 11:
+                # $PGNSS,BTRK,<prn>,<F|P>,<|P|>,<|E|>,<|L|>,<lock>,<Doppler>,<E-L>,<C/N0>
+                prn = int(f[2])
+                if t - btrk_last.get(prn, -1e9) >= 5:
+                    btrk_last[prn] = t
+                    print(f"{DIM}[{stamp}] C{prn:02d} loop: {'pull-in' if f[3] == 'F' else 'PLL'}  "
+                          f"P {f[4]} E {f[5]} L {f[6]}  lock {f[7]}  Doppler {f[8]}  E-L {f[9]}  C/N0 {f[10]}{END}")
             elif kind == "BSRCH" and len(f) >= 5:
                 ok = f[4] == "TRK"
                 print(f"[{stamp}] C{int(f[2]):02d}: code window search ratio {f[3]} -> "

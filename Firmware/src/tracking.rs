@@ -75,6 +75,20 @@ const EARLY_RATIO: f32 = 5.0;
 const FL_SHIFT_HZ: f64 = 500.0;
 /// Galileo's 4 ms dumps put its false lock 125 Hz off (180 deg per dump).
 const FL_SHIFT_HZ_GAL: f64 = 125.0;
+/// BeiDou B1C: the FLL's atan pull-in is only +-25 Hz with 10 ms dumps, and a start error
+/// beyond it settles 1/(2T) = 50 Hz off - a false lock that reads ~4 dB low and (seen
+/// outdoors: 20 dB-Hz against Galileo's 28) gets the channel dropped as weak. So a weak
+/// BeiDou channel first tries the carrier 50 Hz up, then down, then gives up.
+const FL_SHIFT_HZ_BDS: f64 = 50.0;
+/// The BeiDou carrier retries, Hz from where it first locked: the +-25 Hz between the
+/// FLL's pull-in range and its 50 Hz alias first (the -50 Hz try read best outdoors, 23
+/// against 17-20, so the start can be off by an amount between the two), then +-50.
+const BDS_FL_SEQ: [f64; 4] = [25.0, -25.0, FL_SHIFT_HZ_BDS, -FL_SHIFT_HZ_BDS];
+/// BeiDou loss limit: noise alone reads 1/(pi T) = 15 dB-Hz on this estimate with 10 ms
+/// dumps (Galileo, 4 ms: 19; GPS, 1 ms: 25), so 24 was far stricter than for the others.
+const LOST_CN0_BDS: f32 = 19.0;
+/// $PGNSS,BTRK diagnostics: every this many dumps (0.5 s) per BeiDou channel.
+const BTRK_EVERY: u32 = 50;
 const CAP_CHUNK_BUSY: usize = 64;                // capture bytes read per pass while tracking
 const CAP_CHUNK_IDLE: usize = 128;
 
@@ -654,6 +668,15 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
         trk.update(&cor);
         tm.upd = tm.upd.max(t.elapsed().as_micros());
 
+        // BeiDou diagnostics (auto mode): what the loops are doing, twice a second.
+        // $PGNSS,BTRK,<prn>,<F|P>,<|P|>,<|E|>,<|L|>,<lock>,<Doppler Hz>,<E-L disc>,<C/N0>
+        if c.bds && auto.on && trk.dumps_seen() % BTRK_EVERY == 0 {
+            let m = |i: i32, q: i32| libm::sqrt((i as f64) * (i as f64) + (q as f64) * (q as f64));
+            usb::send(&nav::nmea::sentence(format_args!("PGNSS,BTRK,{},{},{:.0},{:.0},{:.0},{:.2},{:.1},{:.3},{:.0}",
+                c.prn, if trk.in_pll() { 'P' } else { 'F' }, m(cor.ip, cor.qp), m(cor.ie, cor.qe), m(cor.il, cor.ql),
+                trk.lock, trk.doppler, trk.disc, if c.front.cn0.is_finite() { c.front.cn0 } else { 0.0 })));
+        }
+
         // nav side: from the moment the PLL runs
         let mut false_lock = false;
         let mut lost = false;
@@ -695,11 +718,13 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
             }
             c.cn0_n += 1;
             if c.cn0_n % if c.bds { BDS_LOST_WINDOW } else if c.gal { GAL_LOST_WINDOW } else { 1000 } == 0 {
-                let weak = !(c.front.cn0 >= if c.gal || c.bds { LOST_CN0_GAL } else { LOST_CN0 });
+                let weak = !(c.front.cn0 >= if c.bds { LOST_CN0_BDS } else if c.gal { LOST_CN0_GAL } else { LOST_CN0 });
                 c.low = if weak { c.low + 1 } else { 0 };
                 if c.fl_try > 0 {
                     if weak { false_lock = true; }                     // that guess lost the signal
-                    else if c.front.bit_synced() { c.fl_try = 0; }     // recovered
+                    else if c.front.bit_synced() || c.bds { c.fl_try = 0; }   // recovered
+                } else if c.bds && weak {
+                    false_lock = true;                                 // weak: maybe 50 Hz off (see FL_SHIFT_HZ_BDS)
                 }
                 lost = auto.on && c.low >= LOST_SECS;
             }
@@ -714,17 +739,32 @@ async fn pass(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, csign: 
         if false_lock {
             if c.fl_try == 0 { c.fl_f0 = trk.doppler; }
             c.fl_try += 1;
-            let shift = if c.gal { FL_SHIFT_HZ_GAL } else { FL_SHIFT_HZ };
-            if c.gal {
+            let shift = if c.bds { FL_SHIFT_HZ_BDS } else if c.gal { FL_SHIFT_HZ_GAL } else { FL_SHIFT_HZ };
+            if c.bds {
+                // $PGNSS,BFL,<prn>,<try>,<Hz where it locked>,<C/N0 read>
+                usb::send(&nav::nmea::sentence(format_args!("PGNSS,BFL,{},{},{:.0},{:.0}",
+                    c.prn, c.fl_try, c.fl_f0, if c.front.cn0.is_finite() { c.front.cn0 } else { 0.0 })));
+            } else if c.gal {
                 usb::send(&nav::nmea::sentence(format_args!("PGNSS,GFL,{},{},{:.0}", c.prn, c.fl_try, c.fl_f0)));
             }
-            match c.fl_try {
-                1 => trk.restart_carrier(c.fl_f0 + shift),
-                2 => trk.restart_carrier(c.fl_f0 - shift),
-                _ => {
-                    trk.restart_carrier(c.fl_f0);
-                    c.fl_try = 0;
-                    lost |= auto.on;
+            if c.bds {
+                match BDS_FL_SEQ.get(c.fl_try as usize - 1) {
+                    Some(d) => trk.restart_carrier(c.fl_f0 + d),
+                    None => {
+                        trk.restart_carrier(c.fl_f0);
+                        c.fl_try = 0;
+                        lost |= auto.on;
+                    }
+                }
+            } else {
+                match c.fl_try {
+                    1 => trk.restart_carrier(c.fl_f0 + shift),
+                    2 => trk.restart_carrier(c.fl_f0 - shift),
+                    _ => {
+                        trk.restart_carrier(c.fl_f0);
+                        c.fl_try = 0;
+                        lost |= auto.on;
+                    }
                 }
             }
             if c.nav_on { let _ = NAV_MSG.try_send(NavMsg::Stop { ch: i as u8 }); }

@@ -87,7 +87,11 @@ impl Tracker {
             // + : signal arrives earlier than P -> speed the code up
             self.disc = (self.e_sum - self.l_sum) / (self.e_sum + self.l_sum);
             let tau = if self.gal { DLL_K_GAL } else { DLL_K_GPS } * self.disc;   // chips
-            self.code_corr = 4.0 * DLL_BN * tau;        // chips/s
+            // BeiDou: no DLL while the FLL pulls in. A 10 ms dump keeps little energy until
+            // the carrier is within ~25 Hz, so E-L is mostly noise then and could walk the
+            // code off BOC's narrow peak; the Doppler-aided code rate alone holds it for 1 s.
+            let pulling_in = self.bds && self.carrier_loop && self.ms < self.fll_dumps();
+            self.code_corr = if pulling_in { 0.0 } else { 4.0 * DLL_BN * tau };   // chips/s
             self.e_sum = 0.0;
             self.l_sum = 0.0;
             self.n = 0;
@@ -138,6 +142,9 @@ impl Tracker {
 
     /// True once the FLL stage is over and the Costas PLL runs (bits are valid from here).
     pub fn in_pll(&self) -> bool { self.carrier_loop && self.ms >= self.fll_dumps() }
+
+    /// Dumps the carrier loop has seen since it (re)started.
+    pub fn dumps_seen(&self) -> u32 { self.ms }
 
     /// Move the carrier loop to `doppler` and pull in again from the FLL stage. Used to
     /// get out of a false lock: a PLL 500 Hz off sees the phase turn 180 deg per dump,

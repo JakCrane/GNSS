@@ -29,6 +29,14 @@
 //!                                                  full search, looked for again in a fresh
 //!                                                  capture near its Doppler; OK -> lined up
 //!   $PGNSS,BCHKD,<seconds>,<rechecked>,<confirmed> that recheck capture finished
+//!   $PGNSS,BFL,<prn>,<try>,<Hz>,<C/N0>             a BeiDou channel read weak after locking:
+//!                                                  carrier moved (tries 1-4: +25, -25, +50,
+//!                                                  -50 Hz from where it locked; 5: back,
+//!                                                  given up) - a false lock / start error
+//!   $PGNSS,BTRK,<prn>,<F|P>,<|P|>,<|E|>,<|L|>,<lock>,<Doppler>,<E-L>,<C/N0>   BeiDou loop
+//!                                                  diagnostics, 2 per second per channel:
+//!                                                  F = FLL pull-in, P = PLL; lock ~1 = phase
+//!                                                  locked; |E| ~ |L| < |P| = on the code peak
 //!   $PGNSS,BSRCH,<prn>,<ratio>,<TRK|FAIL>          a BeiDou satellite's code window search
 //!   $PGNSS,BDS,<prn>:<C/N0>:<frames ok>/<failed>:<eph>,...,OFF<m>   every 10 s (B-CNAV1 decoding)
 //!   ($PGNSS,HOT gains a last field: BeiDou ephemerides; $GBGSV / $GBGSA: BeiDou satellites)

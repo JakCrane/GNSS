@@ -31,9 +31,9 @@ pub const SETTLE_MS: u64 = 1000;
 const GAL_PERIOD: f64 = 4e-3;
 /// I/NAV page length (2 s: an even and an odd 1 s part).
 const GAL_PAGE_S: f64 = 2.0;
-/// Where E1-B pages start in each 2 s of GST until a fix has measured it (`page_phase`).
-/// E1-B carries the same pages as E5b-I one second later, so odd seconds is the first
-/// guess. (Even seconds was tried: the board's cross-check disagreed every time, PG0/2039.)
+/// Where E1-B pages start in each 2 s of GST: on odd seconds (E1-B carries the same pages
+/// as E5b-I one second later). Measured outdoors 2026-12-07: PG1623/0@1000.000 (even
+/// seconds had disagreed every time, PG0/2039). Fixes keep re-measuring it (`page_phase`).
 const GAL_PAGE_PHASE: f64 = 1.0;
 /// Largest believable Galileo-GPS range offset (m) in a page-timed fix: really a few
 /// metres to tens of metres (inter-system time offset + receiver biases).
