@@ -29,8 +29,12 @@ pub const PROMPT_LAG_CHIPS_GAL: f64 = 0.125;
 /// Ticks are ignored for this long after a channel starts (loops settling), ms.
 pub const SETTLE_MS: u64 = 1000;
 const GAL_PERIOD: f64 = 4e-3;
-/// I/NAV page length: pages start on even GST seconds.
+/// I/NAV page length (2 s: an even and an odd 1 s part).
 const GAL_PAGE_S: f64 = 2.0;
+/// Where E1-B pages start in each 2 s of GST until a fix has measured it (`page_phase`).
+/// E1-B carries the same pages as E5b-I one second later, so odd seconds is the first
+/// guess. (Even seconds was tried: the board's cross-check disagreed every time, PG0/2039.)
+const GAL_PAGE_PHASE: f64 = 1.0;
 /// Largest believable Galileo-GPS range offset (m) in a page-timed fix: really a few
 /// metres to tens of metres (inter-system time offset + receiver biases).
 const GAL_OFFSET_SANE_M: f64 = 1000.0;
@@ -164,6 +168,9 @@ pub struct Receiver {
     /// Page-timed vs position-timed Galileo transmit times, compared whenever both exist:
     /// (agree, disagree) - a check on page timing for the $PGNSS,GAL line.
     page_check: (u32, u32),
+    /// Where E1-B pages start within each 2 s of GST, seconds: measured from fixes (see
+    /// `t_raw_gal_paged`); GAL_PAGE_PHASE until then.
+    page_phase: Option<f64>,
 }
 
 impl Default for Receiver {
@@ -218,6 +225,7 @@ impl Receiver {
             at!((*p).saved_pos).write(None);
             at!((*p).raw_last).write(None);
             at!((*p).page_check).write((0, 0));
+            at!((*p).page_phase).write(None);
         }
     }
 
@@ -227,7 +235,7 @@ impl Receiver {
         let Self { ch: _, coll: _, eph: _, gal_words: _, gal_eph: _, bds_eph: _, iono: _, leap: _,
                    week: _, use_iono: _, use_tropo: _, doppler_sign: _, use_galileo: _, use_beidou: _,
                    last_fix: _, last_utc: _, x0: _, subframes: _, gal_offset: _, bds_offset: _,
-                   stored_pos: _, fix_tick: _, dirty: _, saved_pos: _, raw_last: _, page_check: _ } = r;
+                   stored_pos: _, fix_tick: _, dirty: _, saved_pos: _, raw_last: _, page_check: _, page_phase: _ } = r;
     }
 
     /// A channel started tracking (`gal`: Galileo E1, `bds`: BeiDou B1C, else GPS L1 C/A).
@@ -401,19 +409,25 @@ impl Receiver {
         n * GAL_PERIOD + tau
     }
 
-    /// Galileo transmit time (satellite clock) for a latch reading from the channel's own
-    /// I/NAV page timing, no position needed: the page that started at dump `page_k` began
-    /// on an even GST second (GST runs with GPS time), so the reading is that second plus
-    /// 4 ms per dump since plus the code phase. Which even second: the one that puts it
-    /// nearest `t_ref`, any GPS satellite's transmit time (all are within ~40 ms).
-    pub fn t_raw_gal_paged(page_k: u64, m: &MeasCh, t_ref: f64) -> f64 {
+    /// Time from the start of the page that began at dump `page_k` to a latch reading.
+    fn since_page(page_k: u64, m: &MeasCh) -> f64 {
         let tau = (m.chip as f64 + m.phase as f64 / 65536.0 - PROMPT_LAG_CHIPS_GAL) / CHIP_RATE;
-        let x = (m.k as f64 - page_k as f64) * GAL_PERIOD + tau;      // time since the page start
+        (m.k as f64 - page_k as f64) * GAL_PERIOD + tau
+    }
+
+    /// Galileo transmit time (satellite clock) for a latch reading from the channel's own
+    /// I/NAV page timing, no position needed. Pages are 2 s and start at the same point of
+    /// every 2 s of GST (GST runs with GPS time) - `phase` seconds in - so the reading is
+    /// that start plus 4 ms per dump since plus the code phase. Which start: the one that
+    /// puts it nearest `t_ref`, any GPS satellite's transmit time (all are within ~40 ms).
+    pub fn t_raw_gal_paged(page_k: u64, m: &MeasCh, t_ref: f64, phase: f64) -> f64 {
+        let x = Self::since_page(page_k, m) + phase;
         x + GAL_PAGE_S * libm::round((t_ref - x) / GAL_PAGE_S)
     }
 
-    /// Page-timed vs position-timed Galileo times: (agreed, disagreed) so far.
-    pub fn page_check(&self) -> (u32, u32) { self.page_check }
+    /// Page-timed vs position-timed Galileo times: (agreed, disagreed) so far, and the
+    /// page phase measured (s; None until a fix has measured it).
+    pub fn page_check(&self) -> (u32, u32, Option<f64>) { (self.page_check.0, self.page_check.1, self.page_phase) }
 
     /// A latch tick: solve if enough usable channels. Updates the last fix / UTC.
     pub fn on_meas(&mut self, m: &MeasEpoch) -> Option<Fix> {
@@ -473,14 +487,16 @@ impl Receiver {
         let t_ref = if n > 0 { gps[0].map(|o| o.t_raw) } else { None };
         let mut paged = false;
         let mut check = (0u32, 0u32);
+        let mut measured: Option<f64> = None;
         if self.use_galileo && (coarse.is_some() || t_ref.is_some()) {
             for (i, mc) in m.ch.iter().enumerate() {
                 let Some(mc) = mc else { continue };
                 let c = &self.ch[i];
                 if !c.active || !c.gal || c.gen != mc.gen || na >= NCH { continue; }
                 let Some(Some(eph)) = self.gal_eph.get(c.prn as usize) else { continue };
+                let phase = self.page_phase.unwrap_or(GAL_PAGE_PHASE);
                 let t_page = match (c.page_k, t_ref) {
-                    (Some(pk), Some(tr)) if mc.k >= pk => Some(Self::t_raw_gal_paged(pk, mc, tr)),
+                    (Some(pk), Some(tr)) if mc.k >= pk => Some(Self::t_raw_gal_paged(pk, mc, tr, phase)),
                     _ => None,
                 };
                 let t = match coarse {
@@ -489,6 +505,11 @@ impl Receiver {
                         let t = Self::t_raw_gal(eph, mc, x, t_rx);
                         if let Some(tp) = t_page {
                             if libm::fabs(tp - t) < 1e-6 { check.0 += 1; } else { check.1 += 1; }
+                        }
+                        // measure the page phase: where in its 2 s this page really started
+                        if let Some(pk) = c.page_k.filter(|&pk| mc.k >= pk) {
+                            let ph = t - Self::since_page(pk, mc);
+                            measured = Some(ph - GAL_PAGE_S * libm::floor(ph / GAL_PAGE_S));
                         }
                         t
                     }
@@ -507,6 +528,7 @@ impl Receiver {
         }
         self.page_check.0 = self.page_check.0.saturating_add(check.0);
         self.page_check.1 = self.page_check.1.saturating_add(check.1);
+        if measured.is_some() { self.page_phase = measured; }
         if let (true, Some((x, t_rx))) = (self.use_beidou, coarse) {
             for (i, mc) in m.ch.iter().enumerate() {
                 let Some(mc) = mc else { continue };

@@ -535,9 +535,13 @@ fn gal_report(rx: &Receiver) {
         let _ = core::fmt::Write::write_fmt(&mut l, format_args!(",{}:{:.0}:{}/{}:{}:{}",
             g.prn, if g.cn0.is_finite() { g.cn0 } else { 0.0 }, g.pages_ok, g.pages_bad, conv, g.eph as u8));
     }
-    // page timing checked against position timing: PG<agreed>/<disagreed> (all should agree)
-    let (pg_ok, pg_bad) = rx.page_check();
-    let _ = core::fmt::Write::write_fmt(&mut l, format_args!(",PG{}/{}", pg_ok, pg_bad));
+    // page timing checked against position timing: PG<agreed>/<disagreed>@<page phase ms>
+    // (the phase: where in each 2 s of GST the E1-B pages start, measured from fixes)
+    let (pg_ok, pg_bad, phase) = rx.page_check();
+    let _ = match phase {
+        Some(p) => core::fmt::Write::write_fmt(&mut l, format_args!(",PG{}/{}@{:.3}", pg_ok, pg_bad, p * 1e3)),
+        None => core::fmt::Write::write_fmt(&mut l, format_args!(",PG{}/{}@", pg_ok, pg_bad)),
+    };
     // last field: the learned Galileo-GPS offset, m (blank until measured)
     let _ = match rx.gal_offset() {
         Some(o) => core::fmt::Write::write_fmt(&mut l, format_args!(",OFF{:.1}", o)),

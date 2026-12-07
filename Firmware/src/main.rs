@@ -15,9 +15,11 @@
 //!   $PGNSS,GFL,<prn>,<try>,<Hz>                    Galileo false lock (125 Hz off) seen,
 //!                                                  carrier moved (try 1: +125 Hz, 2: -125 Hz)
 //!   $PGNSS,GAL,<prn>:<C/N0>:<pages ok>/<failed>:<Viterbi order>:<eph>,...,OFF<m>   every 10 s
-//!                                                  PG<ok>/<bad>: Galileo page timing (used for
-//!                                                  fixes before any position) agreeing with
-//!                                                  position timing, epochs - <bad> should stay 0
+//!                                                  PG<ok>/<bad>@<ms>: Galileo page timing (used
+//!                                                  for fixes before any position) agreeing with
+//!                                                  position timing, and where in each 2 s the
+//!                                                  E1-B pages start (measured) - <bad> should
+//!                                                  stop growing once <ms> is measured
 //!   $PGNSS,HOT,<GPS eph>,<Galileo eph>,<saved week>,<saved TOW>,<position 0/1>   at connect:
 //!                                                  what the hot-start store held at power-up
 //!   $PGNSS,SAVE,<GPS eph>,<Galileo eph>,<OK|FAIL>  hot-start state saved (every 30 s if changed)

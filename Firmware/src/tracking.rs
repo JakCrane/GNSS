@@ -1042,6 +1042,17 @@ async fn manage(fpga: &mut Fpga, chans: &mut [Chan; NCH], auto: &mut Auto, busy:
                 }
             }
         }
+        Cap::Started(t0, _, recheck) if !*recheck && bds_on && !auto.bds_hints.is_empty() => {
+            // an ordinary capture started before the hints came, still waiting for the
+            // buffer: give way to the recheck (else it takes the buffer the moment it's free)
+            next = Some(Cap::Idle);
+            if let Some(r) = auto.gref {
+                if !r.done && r.t_cap == *t0 {
+                    chans[r.ch].gref = false;
+                    auto.gref = None;
+                }
+            }
+        }
         Cap::Started(t0, gal, recheck) => {
             match fpga.capture_busy().await {
                 Ok(false) => {

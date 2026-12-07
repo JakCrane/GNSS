@@ -101,7 +101,7 @@ fn galileo_coarse_time_and_combined_fix() {
             let mc = MeasCh { gen: 1, k: page_k + dumps as u64, chip: tau_chips.floor() as u16,
                               phase: ((tau_chips - tau_chips.floor()) * 65536.0) as u16,
                               doppler: f64::NAN, cn0: 40.0, carr: f64::NAN, carr_ticks: 0 };
-            let got = Receiver::t_raw_gal_paged(page_k, &mc, t_gps_ref);
+            let got = Receiver::t_raw_gal_paged(page_k, &mc, t_gps_ref, 0.0);
             println!("E{prn}: page {back} s back: true {t_raw:.9} paged {got:.9} (diff {:.1} ns)", (got - t_raw) * 1e9);
             assert!((got - t_raw).abs() < 1e-9);
         }
